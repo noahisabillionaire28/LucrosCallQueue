@@ -2,8 +2,8 @@
 (() => {
 'use strict';
 
-const STEPS = [1, 3, 5, 7];
 const STORE = 'cq.v1';
+const OFFSETS = [3, 5, 7]; // follow-up days after the first call
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -15,19 +15,41 @@ const parts = (s) => s.split('-').map(Number);
 const addDays = (s, n) => { const [y, m, d] = parts(s); return isoDate(new Date(y, m - 1, d + n)); };
 const daysBetween = (a, b) => { const [y1, m1, d1] = parts(a); const [y2, m2, d2] = parts(b); return Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / 864e5); };
 const fmtDate = (s) => { const [y, m, d] = parts(s); return new Date(y, m - 1, d).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); };
+const fmtTime = (iso) => new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+const stamp = (iso) => { const d = new Date(iso); return `${isoDate(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+
+/* ---------- outcomes & statuses ---------- */
+const OUTCOMES = {
+  noanswer: 'No Answer', wrong: 'Wrong Number / Doesn’t Exist', haswebsite: 'Already Has Website', notint: 'Not Interested',
+  interested: 'Interested', booked: 'Booked Meeting', won: 'Won',
+};
+const LEGACY = { voicemail: 'Left voicemail', talked: 'Talked – follow up', callback: 'Call back', badnum: 'Bad number' };
+const label = (k) => OUTCOMES[k] || LEGACY[k] || k;
+const SEQUENCE = new Set(['noanswer', 'interested']); // get day 3 / 5 / 7 follow-ups
+const REMOVE = new Set(['wrong', 'haswebsite', 'notint']); // leave the call list for good
+const STATUS_LABEL = { new: 'To call', active: 'Follow-up', interested: 'Interested', dead: 'Dead', removed: 'Removed', booked: 'Booked', won: 'Won' };
+const lastLog = (l) => (l.log || [])[(l.log || []).length - 1];
+const lastOut = (l) => lastLog(l)?.outcome;
+const title = (l) => l.company || l.name || l.phone || 'Lead';
+const scoreNum = (l) => (typeof l.score === 'number' && isFinite(l.score) ? l.score : -Infinity);
+const stepText = (l) => (l.status === 'active' ? `Follow-up ${(l.seqStep || 0) + 1} of 3` : STATUS_LABEL[l.status] || '');
 
 /* ---------- state ---------- */
 let state = load();
-let ui = { tab: 'queue', dayFilter: 'all', leadSeg: 'new', search: '', openId: null };
 let lastDeleted = null;
 let pendingCallId = null;
+let ui = { tab: queryDueFollowUps(state.leads, today()).length ? 'followups' : 'tocall', dayFilter: 'all', calledFilter: 'all', search: '', openId: null };
 
 function load() {
   try {
     const s = JSON.parse(localStorage.getItem(STORE));
-    if (s && Array.isArray(s.leads)) return Object.assign({ leads: [], settings: {} }, s);
+    if (s && Array.isArray(s.leads)) {
+      const st = Object.assign({ leads: [], settings: {} }, s);
+      if (st.v !== 2) { st.leads.forEach(migrateLegacy); st.v = 2; localStorage.setItem(STORE, JSON.stringify(st)); }
+      return st;
+    }
   } catch (e) {}
-  return { leads: [], settings: {} };
+  return { v: 2, leads: [], settings: {} };
 }
 function save() {
   try { localStorage.setItem(STORE, JSON.stringify(state)); } catch (e) { toast('Could not save — storage full or blocked'); }
@@ -35,62 +57,71 @@ function save() {
 const byId = (id) => state.leads.find((l) => l.id === id);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
+// Leads saved by the earlier Day 1/3/5/7 version → this version's statuses.
+function migrateLegacy(l) {
+  l.log = (l.log || []).map((x) => (x.outcome === 'badnum' ? { ...x, outcome: 'wrong' } : x));
+  const called = l.log.length > 0;
+  if (l.status === 'active' && l.seqDay === 1 && !called) l.status = 'new';
+  if (l.status === 'active') {
+    l.firstCall = l.firstCall || (called ? isoDate(new Date(l.log[0].at)) : l.seqStart || today());
+    l.seqStep = l.seqStep ?? Math.max(0, OFFSETS.indexOf(l.seqDay));
+  } else if (l.status === 'done') l.status = 'dead';
+  else if (l.status === 'won') l.status = 'booked'; // old "won" was set by Booked meeting
+  else if (l.status === 'lost') l.status = 'removed';
+  if (l.status !== 'active') l.nextDate = null;
+  if (l.notes && !l.sheetNotes) l.sheetNotes = l.notes;
+  delete l.notes; delete l.seqDay; delete l.seqStart; delete l.extra;
+}
+
 /* =====================================================================
-   LAYER 1 — QUERY: which leads qualify? (data only, no grouping/styling)
-   Active sequence AND next attempt date on or before today (date-only).
+   LAYER 1 — QUERY: which leads are due a follow-up? (data only)
+   In sequence AND next follow-up date on or before today (date-only).
    ===================================================================== */
-function queryDueLeads(leads, asOf) {
+function queryDueFollowUps(leads, asOf) {
   return leads.filter((l) => l.status === 'active' && l.nextDate && l.nextDate <= asOf);
 }
 
 /* =====================================================================
-   LAYER 2 — PRESENTATION: bucket by day-in-sequence, overdue first.
+   LAYER 2 — PRESENTATION: bucket by follow-up step, overdue first.
    Due today = on time. Due before today = overdue.
    ===================================================================== */
-function buildQueueView(dueLeads, asOf) {
-  const groups = STEPS.map((day) => ({ day, rows: [] }));
+function buildFollowUpView(dueLeads, asOf) {
+  const groups = OFFSETS.map((day, i) => ({ step: i + 1, day, rows: [] }));
   for (const lead of dueLeads) {
-    const g = groups.find((x) => x.day === lead.seqDay) || groups[0];
+    const g = groups[Math.min(lead.seqStep || 0, groups.length - 1)];
     const daysLate = daysBetween(lead.nextDate, asOf);
     g.rows.push({ lead, daysLate, overdue: daysLate > 0 });
   }
   for (const g of groups) {
-    g.rows.sort((a, b) => b.daysLate - a.daysLate || (a.lead.name || '').localeCompare(b.lead.name || ''));
+    g.rows.sort((a, b) => b.daysLate - a.daysLate || scoreNum(b.lead) - scoreNum(a.lead));
     g.overdue = g.rows.filter((r) => r.overdue).length;
   }
   return groups;
 }
 
 /* ---------- lead actions ---------- */
-function startSequence(lead) {
-  const t = today();
-  Object.assign(lead, { status: 'active', seqDay: 1, seqStart: t, nextDate: t });
-}
-const ADVANCE = new Set(['noanswer', 'voicemail', 'talked']);
-const OUTCOMES = {
-  noanswer: 'No answer', voicemail: 'Left voicemail', talked: 'Talked – follow up',
-  callback: 'Call back on date', booked: 'Booked meeting', notint: 'Not interested', badnum: 'Bad number',
-};
-function logOutcome(lead, outcome, note, callbackDate) {
-  const t = today();
+function logOutcome(lead, outcome, note) {
+  const now = new Date(); const t = isoDate(now);
+  const isFollowUp = lead.status === 'active';
   lead.log = lead.log || [];
-  lead.log.push({ at: new Date().toISOString(), day: lead.seqDay, outcome, note: note || '' });
-  if (ADVANCE.has(outcome)) {
-    const i = STEPS.indexOf(lead.seqDay);
-    if (i === -1 || i === STEPS.length - 1) { lead.status = 'done'; lead.nextDate = null; }
-    else { const next = STEPS[i + 1]; lead.nextDate = addDays(t, next - lead.seqDay); lead.seqDay = next; }
-  } else if (outcome === 'callback') {
-    lead.nextDate = callbackDate && callbackDate > t ? callbackDate : addDays(t, 1);
-  } else if (outcome === 'booked') { lead.status = 'won'; lead.nextDate = null; }
-  else { lead.status = 'lost'; lead.nextDate = null; }
+  lead.log.push({ at: now.toISOString(), step: isFollowUp ? (lead.seqStep || 0) + 1 : 0, outcome, note: note || '' });
+  lead.draft = '';
+  if (SEQUENCE.has(outcome)) {
+    if (isFollowUp) lead.seqStep = (lead.seqStep || 0) + 1;
+    else Object.assign(lead, { status: 'active', firstCall: t, seqStep: 0 });
+    if (lead.seqStep >= OFFSETS.length) { lead.status = outcome === 'noanswer' ? 'dead' : 'interested'; lead.nextDate = null; }
+    else { const due = addDays(lead.firstCall, OFFSETS[lead.seqStep]); lead.nextDate = due > t ? due : addDays(t, 1); }
+  } else if (REMOVE.has(outcome)) { lead.status = 'removed'; lead.nextDate = null; }
+  else { lead.status = outcome; lead.nextDate = null; } // booked / won
 }
+function snapshot(l) { const json = JSON.stringify(l); return () => { const i = state.leads.indexOf(byId(l.id)); if (i > -1) state.leads[i] = JSON.parse(json); save(); render(); }; }
 function deleteLead(id) {
   const i = state.leads.findIndex((l) => l.id === id);
   if (i < 0) return;
   lastDeleted = { lead: state.leads[i], index: i };
   state.leads.splice(i, 1);
   save(); render();
-  toast(`Deleted ${lastDeleted.lead.name || 'lead'}`, 'Undo', () => {
+  toast(`Deleted ${title(lastDeleted.lead)}`, 'Undo', () => {
     if (!lastDeleted) return;
     state.leads.splice(lastDeleted.index, 0, lastDeleted.lead);
     lastDeleted = null; save(); render();
@@ -116,22 +147,37 @@ function parseCSV(text) {
   if (f !== '' || row.length) { row.push(f); rows.push(row); }
   return rows.filter((r) => r.some((x) => x.trim() !== ''));
 }
+// Header names → lead fields. Matches the "New Business Leads" sheet first; other columns are ignored.
 const FIELDS = {
-  name: ['name', 'full name', 'contact', 'contact name', 'owner', 'owner name', 'lead', 'lead name'],
+  name: ['owner name', 'owner', 'name', 'full name', 'contact', 'contact name', 'lead name'],
   first: ['first name', 'first', 'firstname'],
   last: ['last name', 'last', 'lastname', 'surname'],
-  company: ['company', 'business', 'business name', 'company name', 'organization', 'account', 'title'],
+  company: ['business name', 'company', 'business', 'company name', 'organization', 'account'],
   phone: ['phone', 'phone number', 'mobile', 'cell', 'number', 'tel', 'telephone', 'mobile phone', 'work phone'],
-  email: ['email', 'email address', 'e-mail'],
-  website: ['website', 'url', 'site', 'web', 'domain'],
-  city: ['city', 'location', 'area', 'address'],
-  industry: ['industry', 'niche', 'category', 'type'],
-  notes: ['notes', 'note', 'comments'],
-  // columns written by Export CSV, so an export can be re-imported with sequence progress intact
-  status: ['status'], seqDay: ['seqday', 'sequence day'], nextDate: ['nextdate', 'next date'],
-  lastOutcome: ['lastoutcome', 'last outcome'], lastNote: ['lastnote', 'last note'], lastCalled: ['lastcalled', 'last called'], attempts: ['attempts'],
+  email: ['email', 'email address', 'e mail'],
+  website: ['website url', 'website', 'url', 'site', 'web', 'domain'],
+  address: ['address', 'street', 'street address'],
+  city: ['city', 'location', 'area'],
+  zip: ['zip', 'zip code', 'zipcode', 'postal code'],
+  industry: ['business type', 'industry', 'niche', 'category', 'type'],
+  description: ['description', 'about'],
+  dateFiled: ['date filed', 'filed', 'date'],
+  hasWebsite: ['has website'],
+  googleProfile: ['google profile', 'google business profile', 'google maps', 'gmb'],
+  score: ['lead score', 'score'],
+  sheetStatus: ['status'],
+  sheetNotes: ['notes', 'note', 'comments'],
+  // columns written by Export CSV, so an export re-imports with progress intact
+  appStatus: ['app status'], seqStep: ['sequence step'], firstCall: ['first call'], nextFollowUp: ['next follow up'], callLog: ['call log'],
+  // export format of the earlier version
+  seqDay: ['seqday'], nextDate: ['nextdate'], lastOutcome: ['lastoutcome'], lastNote: ['lastnote'], lastCalled: ['lastcalled'],
 };
+const SHEET_FIELDS = ['name', 'company', 'phone', 'email', 'website', 'address', 'city', 'zip', 'industry', 'description', 'dateFiled', 'hasWebsite', 'googleProfile', 'score', 'sheetStatus', 'sheetNotes'];
 const normHead = (h) => h.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s || '');
+const labelKey = (s) => Object.keys(OUTCOMES).find((k) => OUTCOMES[k] === s) || Object.keys(LEGACY).find((k) => LEGACY[k] === s);
+const V1_LABELS = { 'No answer': 'noanswer', 'Left voicemail': 'voicemail', 'Talked – follow up': 'talked', 'Call back on date': 'callback', 'Booked meeting': 'booked', 'Not interested': 'notint', 'Bad number': 'badnum' };
+
 function rowsToLeads(rows) {
   if (rows.length < 2) return [];
   const heads = rows[0].map(normHead);
@@ -141,24 +187,29 @@ function rowsToLeads(rows) {
     if (i > -1) col[k] = i;
   }
   if (col.phone === undefined) { const i = heads.findIndex((h) => /phone|mobile|cell/.test(h)); if (i > -1) col.phone = i; }
-  const used = new Set(Object.values(col));
   return rows.slice(1).map((r) => {
     const g = (k) => (col[k] !== undefined ? (r[col[k]] || '').trim() : '');
-    const extra = {};
-    rows[0].forEach((h, i) => { if (!used.has(i) && (r[i] || '').trim()) extra[h.trim() || `col${i + 1}`] = r[i].trim(); });
-    let name = g('name') || [g('first'), g('last')].filter(Boolean).join(' ');
-    const company = g('company');
-    if (!name) name = company;
-    const lead = { name, company: company === name ? '' : company, phone: g('phone'), email: g('email'), website: g('website'), city: g('city'), industry: g('industry'), notes: g('notes'), extra };
-    const status = g('status');
-    if (['new', 'active', 'done', 'won', 'lost'].includes(status)) {
-      const day = Number(g('seqDay'));
-      lead.restore = { status, seqDay: STEPS.includes(day) ? day : null, nextDate: /^\d{4}-\d{2}-\d{2}$/.test(g('nextDate')) ? g('nextDate') : null,
-        lastOutcome: Object.keys(OUTCOMES).find((k) => OUTCOMES[k] === g('lastOutcome')), lastNote: g('lastNote'), lastCalled: g('lastCalled') };
-      if (status === 'active' && !lead.restore.nextDate) lead.restore.nextDate = today();
+    const lead = {};
+    for (const k of SHEET_FIELDS) lead[k] = g(k);
+    if (!lead.name) lead.name = [g('first'), g('last')].filter(Boolean).join(' ');
+    if (lead.company === lead.name) lead.company = '';
+    const n = parseFloat(lead.score.replace(/[^\d.-]/g, ''));
+    lead.score = isFinite(n) ? n : null;
+    const STATUS_KEY = Object.fromEntries(Object.entries(STATUS_LABEL).map(([k, v]) => [v, k]));
+    if (col.appStatus !== undefined && STATUS_KEY[g('appStatus')]) {
+      const step = (g('seqStep').match(/^(\d) of 3/) || [])[1];
+      const log = g('callLog').split('\n').map((line) => {
+        const m = line.match(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}) · (.+?)(?: · (.*))?$/);
+        const outcome = m && labelKey(m[3]);
+        return outcome ? { at: new Date(`${m[1]}T${m[2]}:00`).toISOString(), outcome, note: m[4] || '' } : null;
+      }).filter(Boolean);
+      lead.restore = { status: STATUS_KEY[g('appStatus')], seqStep: step ? Number(step) - 1 : 0, firstCall: isDate(g('firstCall')) ? g('firstCall') : null, nextDate: isDate(g('nextFollowUp')) ? g('nextFollowUp') : null, log };
+    } else if (col.seqDay !== undefined && ['new', 'active', 'done', 'won', 'lost'].includes(lead.sheetStatus)) {
+      lead.restore = { legacy: true, status: lead.sheetStatus, seqDay: Number(g('seqDay')) || null, nextDate: isDate(g('nextDate')) ? g('nextDate') : null, outcome: V1_LABELS[g('lastOutcome')], note: g('lastNote'), called: g('lastCalled') };
+      lead.sheetStatus = '';
     }
     return lead;
-  }).filter((l) => l.name || l.phone);
+  }).filter((l) => l.name || l.company || l.phone);
 }
 const leadKey = (l) => { const d = (l.phone || '').replace(/\D/g, '').slice(-10); return d.length >= 7 ? 'p' + d : 'n' + (l.name + '|' + l.company).toLowerCase(); };
 function mergeLeads(incoming, source) {
@@ -166,19 +217,23 @@ function mergeLeads(incoming, source) {
   let added = 0, updated = 0;
   for (const { restore, ...n } of incoming) {
     const ex = map.get(leadKey(n));
-    if (ex) { for (const k of ['name', 'company', 'phone', 'email', 'website', 'city', 'industry']) if (n[k]) ex[k] = n[k]; ex.extra = Object.assign(ex.extra || {}, n.extra); updated++; }
-    else { const l = Object.assign({ id: uid(), status: 'new', seqDay: null, seqStart: null, nextDate: null, log: [], source, createdAt: today() }, n); state.leads.push(l); map.set(leadKey(l), l); added++; }
+    if (ex) { for (const k of SHEET_FIELDS) if (n[k] !== '' && n[k] !== null) ex[k] = n[k]; updated++; }
+    else { const l = Object.assign({ id: uid(), status: 'new', seqStep: 0, firstCall: null, nextDate: null, log: [], source, createdAt: today() }, n); state.leads.push(l); map.set(leadKey(l), l); added++; }
     if (restore) applyRestore(map.get(leadKey(n)), restore);
   }
   save(); render();
   return { added, updated };
 }
 function applyRestore(l, r) {
-  Object.assign(l, { status: r.status, seqDay: r.seqDay, nextDate: r.status === 'active' ? r.nextDate : null, seqStart: l.seqStart || (r.seqDay ? today() : null) });
-  if (r.lastOutcome && !(l.log || []).length) {
-    const at = /^\d{4}-\d{2}-\d{2}$/.test(r.lastCalled) ? new Date(r.lastCalled + 'T12:00:00').toISOString() : new Date().toISOString();
-    l.log = [{ at, day: r.seqDay, outcome: r.lastOutcome, note: r.lastNote || '' }];
+  const hadLog = (l.log || []).length > 0;
+  if (r.legacy) {
+    Object.assign(l, { status: r.status, seqDay: r.seqDay, nextDate: r.nextDate });
+    if (r.outcome && !hadLog) l.log = [{ at: isDate(r.called) ? new Date(r.called + 'T12:00:00').toISOString() : new Date().toISOString(), outcome: r.outcome, note: r.note || '' }];
+    migrateLegacy(l);
+    return;
   }
+  Object.assign(l, { status: r.status, seqStep: r.seqStep, firstCall: r.firstCall, nextDate: r.status === 'active' ? r.nextDate || today() : null });
+  if (r.log.length && !hadLog) l.log = r.log;
 }
 function sheetCsvUrl(url) {
   if (/output=csv|tqx=out:csv|format=csv/.test(url)) return url;
@@ -195,14 +250,22 @@ async function syncSheet(url) {
   if (!res.ok || /^\s*<(!doctype|html)/i.test(text)) throw new Error('Could not read the sheet. Set sharing to "Anyone with the link → Viewer".');
   return mergeLeads(rowsToLeads(parseCSV(text)), 'sheet');
 }
+const EXPORT_COLS = [
+  ['Business Name', (l) => l.company], ['Owner Name', (l) => l.name], ['Phone', (l) => l.phone], ['Email', (l) => l.email],
+  ['Address', (l) => l.address], ['City', (l) => l.city], ['Zip', (l) => l.zip], ['Business Type', (l) => l.industry],
+  ['Website URL', (l) => l.website], ['Has Website', (l) => l.hasWebsite], ['Google Profile', (l) => l.googleProfile],
+  ['Lead Score', (l) => l.score], ['Date Filed', (l) => l.dateFiled], ['Description', (l) => l.description],
+  ['Status', (l) => l.sheetStatus], ['Notes', (l) => l.sheetNotes],
+  ['App Status', (l) => STATUS_LABEL[l.status]], ['Outcome', (l) => (lastOut(l) ? label(lastOut(l)) : '')],
+  ['Sequence Step', (l) => (l.status === 'active' ? `${(l.seqStep || 0) + 1} of 3` : l.firstCall ? 'Done' : '')],
+  ['First Call', (l) => l.firstCall], ['Last Call', (l) => (lastLog(l) ? stamp(lastLog(l).at) : '')], ['Next Follow-Up', (l) => l.nextDate],
+  ['Call Count', (l) => (l.log || []).length], ['Call Dates', (l) => (l.log || []).map((x) => stamp(x.at)).join(', ')],
+  ['Call Log', (l) => (l.log || []).map((x) => `${stamp(x.at)} · ${label(x.outcome)}${x.note ? ' · ' + x.note.replace(/\s*\n\s*/g, ' ') : ''}`).join('\n')],
+  ['Latest Note', (l) => lastLog(l)?.note],
+];
 function exportCSV() {
-  const cols = ['name', 'company', 'phone', 'email', 'website', 'city', 'industry', 'status', 'seqDay', 'nextDate', 'attempts', 'lastOutcome', 'lastNote', 'lastCalled'];
   const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const lines = [cols.join(',')].concat(state.leads.map((l) => {
-    const last = (l.log || [])[l.log.length - 1] || {};
-    const v = { ...l, attempts: (l.log || []).length, lastOutcome: OUTCOMES[last.outcome] || '', lastNote: last.note || '', lastCalled: last.at ? last.at.slice(0, 10) : '' };
-    return cols.map((c) => q(v[c])).join(',');
-  }));
+  const lines = [EXPORT_COLS.map(([h]) => q(h)).join(',')].concat(state.leads.map((l) => EXPORT_COLS.map(([, f]) => q(f(l))).join(',')));
   const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = `call-queue-${today()}.csv`; a.click();
@@ -214,16 +277,17 @@ const me = () => state.settings.myName || '[your name]';
 const first = (l) => (l.name || '').split(' ')[0] || 'there';
 const DAY_TIPS = {
   1: (l) => `Opener: "Hey ${first(l)}, it's ${me()} — I'll be quick. I was looking at ${l.company || 'your business'} online and had a question: who handles the calls when you can't pick up?" Goal = book a 15-min call, not sell.`,
-  3: () => 'Call at a different time than Day 1 (early AM or 4–5pm). If they pick up: "Tried you earlier this week — 30 seconds and you tell me if it’s worth a follow-up?"',
+  3: () => 'Call at a different time than the first call (early AM or 4–5pm). If they pick up: "Tried you earlier this week — 30 seconds and you tell me if it’s worth a follow-up?"',
   5: (l) => `Leave a 15-sec voicemail, then text right after: "Hey ${first(l)}, ${me()} here — just left you a VM. Quick q: are you missing calls after hours?"`,
   7: (l) => `Breakup call: "${first(l)}, I’ve tried you a few times — should I close your file?" Breakups get the highest reply rate. Text the same line if no answer.`,
 };
+const tipDay = (l) => (l.status === 'active' ? OFFSETS[Math.min(l.seqStep || 0, 2)] : 1);
 const RULES = [
-  { re: /not interested|no thanks|not looking|don'?t want|remove me|stop calling/, t: 'Not interested', s: ['"Totally fair — most owners say that before they hear the numbers. Can I ask one question and then let you go?"', '"If I could show you 10–20 more booked jobs a month without more ad spend, worth 15 minutes, or still a no?"'], tip: 'Don’t argue. Ask one question. If still no → mark Not interested.' },
+  { re: /not interested|no thanks|not looking|don'?t want|remove me|stop calling/, t: 'Not interested', s: ['"Totally fair — most owners say that before they hear the numbers. Can I ask one question and then let you go?"', '"If I could show you 10–20 more booked jobs a month without more ad spend, worth 15 minutes, or still a no?"'], tip: 'Don’t argue. Ask one question. If still no → mark Not Interested.' },
   { re: /email|send (me )?(some )?(info|details|something)|send it over|website/, t: 'Send me info', s: ['"Happy to. So I send the right thing — is your bigger gap getting new leads, or following up with the ones you already get?"', '"I’ll send it now and hold 10 minutes to walk you through it — Tuesday or Thursday better?"'], tip: '"Send info" is a soft brush-off. Tie the email to a calendar slot.' },
   { re: /expensive|cost|price|pricing|budget|afford|money|how much/, t: 'Price', s: ['"Makes sense. What’s one new customer worth to you, roughly?"', '"So if this books 2 extra jobs a month it pays for itself. Let me show you the math in 15 min — fair?"'], tip: 'Never quote price on a cold call. Anchor on value of one customer.' },
   { re: /already (have|got|use|work)|agency|(a|my) guy|someone (who )?(does|handles)|in.?house|marketing (company|person)/, t: 'Already have someone', s: ['"Good — means you value it. Quick one: who answers when someone calls at 8pm or on a Sunday?"', '"We don’t replace them — we plug the leak. Worth seeing side by side?"'], tip: 'Position as add-on (missed calls, speed-to-lead), not replacement.' },
-  { re: /busy|bad time|call (me )?back|in a meeting|driving|on a job|later/, t: 'Busy / call back', s: ['"Totally — 20 seconds and you tell me if it’s worth a call back?"', '"When’s better — tomorrow 8am or 4pm?"'], tip: 'Lock an exact time → use "Call back on date".' },
+  { re: /busy|bad time|call (me )?back|in a meeting|driving|on a job|later/, t: 'Busy / call back', s: ['"Totally — 20 seconds and you tell me if it’s worth a call back?"', '"When’s better — tomorrow 8am or 4pm?"'], tip: 'Lock an exact time and put it in your notes.' },
   { re: /how did you get|where did you get|who gave you|how'?d you get/, t: 'How’d you get my number', s: ['"It’s on your Google listing — I was looking at businesses in your area and noticed something on your site. That’s why I called."'], tip: 'Be specific about what you noticed. Builds trust instantly.' },
   { re: /enough (work|business|leads|clients|customers)|busy enough|fully booked|don'?t need (more|any)/, t: 'We’re busy enough', s: ['"Love that. Then it’s about margin, not volume — are you catching every call?"', '"Our voice AI books the overflow so you can raise prices or pick better jobs. Worth 15 min?"'], tip: 'Shift from more leads → better leads / less admin / higher prices.' },
   { re: /partner|owner|wife|husband|boss|manager|decision|talk to my/, t: 'Need to ask someone', s: ['"Makes sense. Who else weighs in on this?"', '"Let’s get 15 min with both of you so you don’t have to relay it — Thursday work?"'], tip: 'Get the decision maker on the booked call.' },
@@ -240,7 +304,7 @@ function suggest(text) {
 async function askAI(lead, said) {
   const key = state.settings.apiKey;
   if (!key) throw new Error('Add your Claude API key in Import → AI coach.');
-  const history = (lead.log || []).slice(-3).map((x) => `${x.at.slice(0, 10)} Day ${x.day}: ${OUTCOMES[x.outcome]}${x.note ? ' — ' + x.note : ''}`).join('\n');
+  const history = (lead.log || []).slice(-3).map((x) => `${stamp(x.at)}: ${label(x.outcome)}${x.note ? ' — ' + x.note : ''}`).join('\n');
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
@@ -248,7 +312,7 @@ async function askAI(lead, said) {
       model: state.settings.model || 'claude-haiku-5-5',
       max_tokens: 400,
       system: `You are a live cold-call coach for ${me()}, who runs an AI automation agency (websites, AI automations, voice AI receptionists, lead generation) selling to local business owners. The goal of every call is to book a 15-minute meeting. Reply in under 90 words: 2-3 exact lines to say next (in quotes), then one short tip. Plain text, no markdown headers.`,
-      messages: [{ role: 'user', content: `Lead: ${lead.name}${lead.company ? ' at ' + lead.company : ''}${lead.industry ? ' (' + lead.industry + ')' : ''}${lead.city ? ', ' + lead.city : ''}\nSequence day: ${lead.seqDay || 'not started'}\nPrevious attempts:\n${history || 'none'}\n\nWhat the prospect / I just said:\n${said || '(nothing yet — give me an opener)'}` }],
+      messages: [{ role: 'user', content: `Lead: ${lead.name || 'owner unknown'}${lead.company ? ' at ' + lead.company : ''}${lead.industry ? ' (' + lead.industry + ')' : ''}${lead.city ? ', ' + lead.city : ''}${lead.hasWebsite ? '\nHas website: ' + lead.hasWebsite : ''}${lead.description ? '\nAbout: ' + lead.description : ''}\nStage: ${lead.status === 'new' ? 'first call' : stepText(lead)}\nPrevious calls:\n${history || 'none'}\n\nWhat the prospect / I just said:\n${said || '(nothing yet — give me an opener)'}` }],
     }),
   });
   const data = await res.json();
@@ -258,94 +322,109 @@ async function askAI(lead, said) {
 
 /* ---------- rendering ---------- */
 const main = $('#main');
+const TITLES = { tocall: 'To Call', called: 'Called', followups: 'Follow-Ups', setup: 'Import & Settings' };
 function render() {
   const t = today();
-  const due = queryDueLeads(state.leads, t);
+  const due = queryDueFollowUps(state.leads, t);
   const n = due.length;
   for (const el of [$('#dueBadge'), $('#tabBadge')]) { el.textContent = n; el.classList.toggle('zero', n === 0); }
   $('#tabBadge').style.display = n ? '' : 'none';
+  $('#dueBadge').style.display = ui.tab === 'followups' ? '' : 'none';
   try { if (navigator.setAppBadge) (n ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(() => {}); } catch (e) {}
-  const callsToday = state.leads.reduce((s, l) => s + (l.log || []).filter((x) => isoDate(new Date(x.at)) === t).length, 0);
-  const booked = state.leads.filter((l) => l.status === 'won').length;
-  $('#stats').innerHTML = `<b>${callsToday}</b> calls today<br><b>${booked}</b> booked`;
+  const calledToday = state.leads.reduce((s, l) => s + (l.log || []).filter((x) => isoDate(new Date(x.at)) === t).length, 0);
+  const stats = [
+    ['Called today', calledToday],
+    ['Interested', state.leads.filter((l) => lastOut(l) === 'interested' && (l.status === 'active' || l.status === 'interested')).length],
+    ['Booked', state.leads.filter((l) => l.status === 'booked').length],
+    ['Won', state.leads.filter((l) => l.status === 'won').length],
+  ];
+  $('#stats').innerHTML = stats.map(([k, v]) => `<div><b>${v}</b><span>${k}</span></div>`).join('');
+  $('#title').firstChild.nodeValue = TITLES[ui.tab] + ' ';
   document.querySelectorAll('nav.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === ui.tab));
-  $('#dueBadge').style.display = ui.tab === 'queue' ? '' : 'none';
-  if (ui.tab === 'queue') renderQueue(due, t);
-  else if (ui.tab === 'leads') renderLeads(t);
+  if (ui.tab === 'tocall') renderToCall();
+  else if (ui.tab === 'called') renderCalled(t);
+  else if (ui.tab === 'followups') renderFollowUps(due, t);
   else renderSetup();
   if (ui.openId) renderSheet();
 }
 
 function rowHTML(lead, meta, swipeR) {
   const phone = (lead.phone || '').replace(/[^\d+]/g, '');
+  const sub = [lead.company ? lead.name : '', lead.industry, lead.city].filter(Boolean).join(' · ') || lead.phone || '';
   return `<li class="swipe" data-id="${lead.id}">
-    <div class="bg"><span class="l">✓ ${swipeR}</span><span class="r">Delete ✕</span></div>
+    <div class="bg"><span class="l">${swipeR}</span><span class="r">Delete ✕</span></div>
     <div class="row ${meta.overdue ? 'overdue' : ''}">
       <div class="info">
-        <div class="name">${esc(lead.name || lead.company || lead.phone)}</div>
-        <div class="sub">${meta.tags}${esc([lead.company, lead.city].filter(Boolean).join(' · ') || lead.phone || '')}</div>
+        <div class="name">${esc(title(lead))}</div>
+        <div class="sub">${meta.tags}${esc(sub)}</div>
       </div>
       ${phone ? `<a class="callbtn" href="tel:${esc(phone)}" data-call="${lead.id}" aria-label="Call">✆</a>` : ''}
     </div></li>`;
 }
+const searchBox = () => `<input class="search" type="search" placeholder="Search business, owner, phone, city" value="${esc(ui.search)}" id="search">`;
+const matches = (l) => { const q = ui.search.toLowerCase(); return !q || [l.company, l.name, l.phone, l.city, l.industry].join(' ').toLowerCase().includes(q); };
+const scoreTag = (l) => (scoreNum(l) > -Infinity ? `<span class="tag score">★ ${l.score}</span>` : '');
+const emptyHTML = (icon, head, body, btn) => `<div class="empty"><div class="big">${icon}</div><h2>${head}</h2><div>${body}</div>${btn ? `<div class="btnrow" style="justify-content:center">${btn}</div>` : ''}</div>`;
 
-function renderQueue(due, t) {
-  const groups = buildQueueView(due, t);
-  $('#title').firstChild.nodeValue = 'Call Queue ';
+function renderToCall() {
+  const all = state.leads.filter((l) => l.status === 'new');
+  const list = all.filter(matches).sort((a, b) => scoreNum(b) - scoreNum(a) || title(a).localeCompare(title(b)));
+  $('#subhead').innerHTML = searchBox() + (list.length ? `<div class="btnrow"><button class="btn primary block" data-act="startcalling">Start calling · ${list.length} lead${list.length > 1 ? 's' : ''} →</button></div>` : '');
+  if (!list.length) {
+    main.innerHTML = !state.leads.length
+      ? emptyHTML('📥', 'No leads yet', 'Upload your New Business Leads CSV to start.', '<button class="btn primary" data-go="setup">Import leads</button>')
+      : all.length ? emptyHTML('🔍', 'No matches', 'Try a different search.')
+        : emptyHTML('🎉', 'Everyone’s been called', 'Work your follow-ups or import more leads.', '<button class="btn primary" data-go="followups">Follow-ups due →</button>');
+    return;
+  }
+  main.innerHTML = `<ul class="list">${list.slice(0, 500).map((l) => rowHTML(l, { tags: scoreTag(l) }, 'No Answer →')).join('')}</ul>
+    <p class="hint">Highest lead score first · Tap = open lead · Swipe right = No Answer · Swipe left = delete</p>`;
+}
+
+const CALLED_FILTERS = [
+  ['all', 'All', () => true], ['active', 'Follow-up', (l) => l.status === 'active'], ['interested', 'Interested', (l) => lastOut(l) === 'interested'],
+  ['booked', 'Booked', (l) => l.status === 'booked'], ['won', 'Won', (l) => l.status === 'won'], ['dead', 'Dead', (l) => l.status === 'dead'], ['removed', 'Removed', (l) => l.status === 'removed'],
+];
+function renderCalled(t) {
+  const called = state.leads.filter((l) => (l.log || []).length);
+  const fil = CALLED_FILTERS.find((f) => f[0] === ui.calledFilter) || CALLED_FILTERS[0];
+  $('#subhead').innerHTML = `<div class="chips">${CALLED_FILTERS.map(([k, l, f]) => `<button class="chip ${fil[0] === k ? 'on' : ''}" data-cfilter="${k}">${l}<span class="n">${called.filter(f).length}</span></button>`).join('')}</div>${searchBox()}`;
+  const list = called.filter(fil[2]).filter(matches).sort((a, b) => lastLog(b).at.localeCompare(lastLog(a).at));
+  if (!list.length) { main.innerHTML = emptyHTML('📞', called.length ? 'Nothing here' : 'No calls yet', called.length ? 'Try another filter.' : 'Leads show up here once you log an outcome.'); return; }
+  main.innerHTML = `<ul class="list">${list.slice(0, 500).map((l) => {
+    const st = l.status === 'active' ? `<span class="tag ${l.nextDate < t ? 'od' : ''}">${stepText(l)} · ${l.nextDate <= t ? (l.nextDate < t ? 'overdue' : 'due today') : fmtDate(l.nextDate)}</span>`
+      : `<span class="tag ${l.status === 'booked' || l.status === 'won' ? 'today' : ''}">${STATUS_LABEL[l.status]}</span>`;
+    return rowHTML(l, { tags: `${st}<span class="tag">${esc(label(lastOut(l)))} · ${fmtTime(lastLog(l).at)}</span>` }, '');
+  }).join('')}</ul><p class="hint">Tap = open lead · Swipe left = delete</p>`;
+}
+
+function renderFollowUps(due, t) {
+  const groups = buildFollowUpView(due, t);
   $('#subhead').innerHTML = `<div class="chips">${[{ k: 'all', l: 'All', n: due.length }].concat(groups.map((g) => ({ k: String(g.day), l: `Day ${g.day}`, n: g.rows.length })))
     .map((c) => `<button class="chip ${ui.dayFilter === c.k ? 'on' : ''}" data-filter="${c.k}">${c.l}<span class="n">${c.n}</span></button>`).join('')}</div>`;
-
   if (!due.length) {
     const upcoming = state.leads.filter((l) => l.status === 'active' && l.nextDate > t).sort((a, b) => a.nextDate.localeCompare(b.nextDate));
     const fresh = state.leads.filter((l) => l.status === 'new').length;
-    main.innerHTML = `<div class="empty"><div class="big">✅</div><h2>You’re all caught up</h2>
-      <div>${state.leads.length === 0 ? 'Import leads to start your queue.' : upcoming.length ? `Next up: ${upcoming.length} lead${upcoming.length > 1 ? 's' : ''} — first due ${fmtDate(upcoming[0].nextDate)}.` : 'No follow-ups scheduled.'}</div>
-      ${fresh ? `<div class="btnrow" style="justify-content:center"><button class="btn primary" data-go="leads">Start ${fresh} new lead${fresh > 1 ? 's' : ''} →</button></div>` : ''}
-      ${state.leads.length === 0 ? `<div class="btnrow" style="justify-content:center"><button class="btn primary" data-go="setup">Import leads</button></div>` : ''}</div>`;
+    main.innerHTML = emptyHTML('✅', 'You’re all caught up',
+      upcoming.length ? `Next up: ${upcoming.length} follow-up${upcoming.length > 1 ? 's' : ''} — first due ${fmtDate(upcoming[0].nextDate)}.` : 'No follow-ups scheduled.',
+      fresh ? `<button class="btn primary" data-go="tocall">Call ${fresh} new lead${fresh > 1 ? 's' : ''} →</button>` : '');
     return;
   }
   const shown = groups.filter((g) => g.rows.length && (ui.dayFilter === 'all' || String(g.day) === ui.dayFilter));
   if (!shown.length) {
-    main.innerHTML = `<div class="empty"><div class="big">✅</div><h2>Day ${ui.dayFilter} is clear</h2><div>${due.length} still due in other days.</div>
-      <div class="btnrow" style="justify-content:center"><button class="btn" data-filter="all">Show all</button></div></div>`;
+    main.innerHTML = emptyHTML('✅', `Day ${ui.dayFilter} is clear`, `${due.length} still due on other days.`, '<button class="btn" data-filter="all">Show all</button>');
     return;
   }
-  main.innerHTML = shown.map((g) => `<div class="group-h"><span>Day ${g.day} · ${g.rows.length}</span>${g.overdue ? `<span class="od">${g.overdue} overdue</span>` : ''}</div>
-    <ul class="list">${g.rows.map((r) => rowHTML(r.lead, { overdue: r.overdue, tags: r.overdue ? `<span class="tag od">${r.daysLate}d overdue</span>` : '<span class="tag today">Today</span>' }, 'No answer → next')).join('')}</ul>`).join('')
-    + `<p class="hint">Swipe right = no answer, move to next day · Swipe left = delete · Tap = details</p>`;
-}
-
-function renderLeads(t) {
-  $('#title').firstChild.nodeValue = 'Leads ';
-  const segs = [['new', 'New'], ['active', 'In sequence'], ['closed', 'Closed']];
-  const count = (k) => state.leads.filter((l) => (k === 'closed' ? ['won', 'lost', 'done'].includes(l.status) : l.status === k)).length;
-  $('#subhead').innerHTML = `<div class="seg">${segs.map(([k, l]) => `<button class="${ui.leadSeg === k ? 'on' : ''}" data-seg="${k}">${l} ${count(k)}</button>`).join('')}</div>
-    <input class="search" type="search" placeholder="Search name, company, phone" value="${esc(ui.search)}" id="search">`;
-  const q = ui.search.toLowerCase();
-  const list = state.leads.filter((l) => (ui.leadSeg === 'closed' ? ['won', 'lost', 'done'].includes(l.status) : l.status === ui.leadSeg))
-    .filter((l) => !q || [l.name, l.company, l.phone, l.city].join(' ').toLowerCase().includes(q));
-  if (!list.length) {
-    main.innerHTML = `<div class="empty"><div class="big">${ui.leadSeg === 'new' ? '📥' : '—'}</div><h2>${ui.leadSeg === 'new' ? 'No new leads' : 'Nothing here'}</h2>
-      <div>${ui.leadSeg === 'new' ? 'Upload a CSV or connect a Google Sheet.' : ''}</div>
-      ${ui.leadSeg === 'new' ? '<div class="btnrow" style="justify-content:center"><button class="btn primary" data-go="setup">Import leads</button></div>' : ''}</div>`;
-    return;
-  }
-  const label = { won: '<span class="tag today">Booked</span>', lost: '<span class="tag">Lost</span>', done: '<span class="tag">Seq. done</span>' };
-  const swipeR = ui.leadSeg === 'active' ? 'In sequence' : ui.leadSeg === 'new' ? 'Add to sequence' : 'Restart sequence';
-  main.innerHTML = `<ul class="list">${list.slice(0, 500).map((l) => {
-    let tags = '';
-    if (l.status === 'active') tags = `<span class="tag ${l.nextDate < t ? 'od' : ''}">Day ${l.seqDay} · ${l.nextDate <= t ? (l.nextDate < t ? 'overdue' : 'due today') : fmtDate(l.nextDate)}</span>`;
-    else if (label[l.status]) tags = label[l.status];
-    return rowHTML(l, { overdue: false, tags }, swipeR);
-  }).join('')}</ul><p class="hint">Swipe right = ${swipeR.toLowerCase()} · Swipe left = delete</p>`;
+  main.innerHTML = shown.map((g) => `<div class="group-h"><span>Day ${g.day} · Follow-up ${g.step} of 3 · ${g.rows.length}</span>${g.overdue ? `<span class="od">${g.overdue} overdue</span>` : ''}</div>
+    <ul class="list">${g.rows.map((r) => rowHTML(r.lead, { overdue: r.overdue, tags: (r.overdue ? `<span class="tag od">${r.daysLate}d overdue</span>` : '<span class="tag today">Today</span>') + (lastOut(r.lead) === 'interested' ? '<span class="tag score">Interested</span>' : '') }, 'No Answer →')).join('')}</ul>`).join('')
+    + '<p class="hint">Tap = open lead · Swipe right = No Answer · Swipe left = delete</p>';
 }
 
 function renderSetup() {
-  $('#title').firstChild.nodeValue = 'Import & Settings ';
   $('#subhead').innerHTML = '';
   const s = state.settings;
   main.innerHTML = `
-  <div class="card"><h3>Upload CSV</h3><p>Columns auto-detected: name, company, phone, email, website, city, industry. Duplicates (same phone) are merged, call history kept.</p>
+  <div class="card"><h3>Upload CSV</h3><p>Columns from your New Business Leads sheet are detected automatically (Business Name, Owner Name, Phone, Lead Score…). Extra columns are ignored. Duplicates (same phone) are merged and call history is kept.</p>
     <label class="btn primary block">Choose CSV file<input type="file" accept=".csv,text/csv" id="csvFile" hidden></label></div>
   <div class="card"><h3>Google Sheet</h3><p>Share the sheet as <b>Anyone with the link → Viewer</b>, paste the link, tap Sync. Re-sync anytime to pull new rows.</p>
     <input type="url" id="sheetUrl" placeholder="https://docs.google.com/spreadsheets/d/…" value="${esc(s.sheetUrl || '')}">
@@ -358,60 +437,57 @@ function renderSetup() {
     <div style="height:8px"></div>
     <select id="model">${[['claude-haiku-5-5', 'Fast (Haiku)'], ['claude-sonnet-5-5', 'Smarter (Sonnet)']].map(([v, l]) => `<option value="${v}" ${(s.model || 'claude-haiku-5-5') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
     <div class="btnrow"><button class="btn primary" id="saveSettings">Save</button></div></div>
-  <div class="card"><h3>Data</h3><p>${state.leads.length} leads saved on this device at this web address. Export a backup weekly. Moving devices or links: Export CSV here, then Upload CSV there — sequence progress comes with it.</p>
+  <div class="card"><h3>Data</h3><p>${state.leads.length} leads saved on this device at this web address. Export a backup weekly: the CSV has every lead with outcome, call dates, sequence step and notes, and re-imports with progress intact.</p>
     <div class="btnrow"><button class="btn" id="exportBtn">Export CSV</button><button class="btn" id="sampleBtn">Load sample</button></div>
     <div class="btnrow"><button class="btn bad" id="clearBtn">Delete all leads</button></div></div>
   <div class="card"><h3>Add to iPhone home screen</h3><p>Open this page in Safari → Share → <b>Add to Home Screen</b>.</p></div>`;
 }
 
+const OUT_BTNS = [['noanswer', ''], ['wrong', ''], ['haswebsite', ''], ['notint', ''], ['interested', 'primary'], ['booked', 'ok'], ['won', 'ok']];
+const link = (v) => (/^https?:\/\//i.test(v) ? v : 'https://' + v);
 function renderSheet() {
   const l = byId(ui.openId);
   if (!l) { closeSheet(); return; }
   const phone = (l.phone || '').replace(/[^\d+]/g, '');
   const t = today();
-  const status = l.status === 'active' ? `Day ${l.seqDay} · ${l.nextDate < t ? `<b style="color:var(--bad)">${daysBetween(l.nextDate, t)}d overdue</b>` : l.nextDate === t ? 'due today' : 'next ' + fmtDate(l.nextDate)}`
-    : { new: 'Not in sequence', won: 'Booked ✅', lost: 'Lost', done: 'Sequence finished' }[l.status];
-  const extra = Object.entries(l.extra || {}).map(([k, v]) => `<div class="kv">${esc(k)}: ${esc(v)}</div>`).join('');
+  const status = l.status === 'active'
+    ? `${stepText(l)} · Day ${OFFSETS[Math.min(l.seqStep || 0, 2)]} · ${l.nextDate < t ? `<b style="color:var(--bad)">${daysBetween(l.nextDate, t)}d overdue</b>` : l.nextDate === t ? 'due today' : 'due ' + fmtDate(l.nextDate)}`
+    : l.status === 'new' ? 'Never called' : `${STATUS_LABEL[l.status]}${lastLog(l) ? ' · last call ' + fmtTime(lastLog(l).at) : ''}`;
+  const facts = [scoreTag(l), l.hasWebsite ? `<span class="tag">Website: ${esc(l.hasWebsite)}</span>` : '', l.dateFiled ? `<span class="tag">Filed ${esc(l.dateFiled)}</span>` : ''].join('');
   const sheet = $('#sheet');
-  const draft = $('#said', sheet)?.value ?? '';
+  const draft = (sheet.dataset.id === l.id ? $('#said', sheet)?.value : null) ?? l.draft ?? '';
+  sheet.dataset.id = l.id;
   sheet.innerHTML = `<div class="grab"></div>
-    <h2>${esc(l.name)}</h2>
-    <div class="kv">${esc([l.company, l.industry, l.city].filter(Boolean).join(' · '))}</div>
+    <h2>${esc(title(l))}</h2>
+    <div class="kv">${esc([l.company ? l.name : '', l.industry, l.city].filter(Boolean).join(' · '))}</div>
     <div class="kv">${status}</div>
+    ${facts ? `<div style="margin-top:6px">${facts}</div>` : ''}
+    ${l.address || l.zip ? `<div class="kv">${esc([l.address, l.city, l.zip].filter(Boolean).join(', '))}</div>` : ''}
     ${l.email ? `<div class="kv"><a href="mailto:${esc(l.email)}">${esc(l.email)}</a></div>` : ''}
-    ${l.website ? `<div class="kv"><a href="${esc(/^https?:/.test(l.website) ? l.website : 'https://' + l.website)}" target="_blank" rel="noopener">${esc(l.website)}</a></div>` : ''}
-    ${extra}
+    ${l.website ? `<div class="kv"><a href="${esc(link(l.website))}" target="_blank" rel="noopener">${esc(l.website)}</a></div>` : ''}
+    ${l.googleProfile ? `<div class="kv">${/^https?:\/\//i.test(l.googleProfile) ? `<a href="${esc(l.googleProfile)}" target="_blank" rel="noopener">Google profile ↗</a>` : 'Google profile: ' + esc(l.googleProfile)}</div>` : ''}
+    ${l.description ? `<div class="kv">${esc(l.description)}</div>` : ''}
+    ${l.sheetNotes ? `<div class="kv">Sheet notes: ${esc(l.sheetNotes)}</div>` : ''}
     <div class="btnrow">
       ${phone ? `<a class="btn ok" href="tel:${esc(phone)}" data-call="${l.id}">✆ Call ${esc(l.phone)}</a><a class="btn" href="sms:${esc(phone)}">Text</a>` : '<span class="kv">No phone number</span>'}
     </div>
-    <div class="btnrow">
-      ${l.status === 'active' ? '' : `<button class="btn primary" data-act="start">${l.status === 'new' ? 'Add to sequence' : 'Restart sequence'} & next →</button>`}
-      <button class="btn bad" data-act="delete">Delete & next →</button>
-    </div>
 
     <div class="label">Script for this step</div>
-    <div class="sug"><b>Day ${l.seqDay || 1}</b>${esc(DAY_TIPS[l.seqDay || 1](l))}</div>
+    <div class="sug"><b>${l.status === 'active' ? stepText(l) : 'First call'}</b>${esc(DAY_TIPS[tipDay(l)](l))}</div>
 
-    <div class="label">What are they saying?</div>
-    <textarea id="said" placeholder="Type or use 🎤 dictation: “send me an email”, “we already have a guy”…">${esc(draft)}</textarea>
+    <div class="label">Notes</div>
+    <textarea id="said" placeholder="Notes from this call (type or 🎤 dictate). Saved with the outcome. Objections like “send me an email” get instant suggestions.">${esc(draft)}</textarea>
     <div id="sugs"></div>
+
+    <div class="label">Outcome</div>
+    <div class="grid2 outs">${OUT_BTNS.map(([k, cls]) => `<button class="btn ${cls}" data-out="${k}">${label(k)}</button>`).join('')}</div>
+    <p class="hint">Tap an outcome to save it with today’s date and time and move to the next lead. No Answer / Interested get follow-ups on day 3, 5 and 7.</p>
+
     <div class="btnrow"><button class="btn" id="aiBtn">✨ Ask AI coach</button></div>
     <div id="aiOut"></div>
 
-    ${l.status === 'active' ? `<div class="label">Log this call</div>
-    <div class="grid2">
-      <button class="btn" data-out="noanswer">No answer</button>
-      <button class="btn" data-out="voicemail">Left voicemail</button>
-      <button class="btn" data-out="talked">Talked – follow up</button>
-      <button class="btn ok" data-out="booked">Booked ✅</button>
-      <button class="btn" data-out="notint">Not interested</button>
-      <button class="btn" data-out="badnum">Bad number</button>
-    </div>
-    <div class="btnrow"><input type="date" id="cbDate" min="${addDays(t, 1)}" value="${addDays(t, 1)}" style="flex:1"><button class="btn" data-out="callback">Call back then</button></div>
-    <p class="hint">No answer / voicemail / follow-up moves them to the next day (1 → 3 → 5 → 7). The note above is saved with the call.</p>` : ''}
-
-    ${(l.log || []).length ? `<div class="label">History</div>${l.log.slice().reverse().map((x) => `<div class="log">${fmtDate(isoDate(new Date(x.at)))} · Day ${x.day ?? '-'} · ${esc(OUTCOMES[x.outcome] || x.outcome)}${x.note ? ' — ' + esc(x.note) : ''}</div>`).join('')}` : ''}
-    <div class="btnrow"><button class="btn bad" data-act="delete">Delete & next →</button><button class="btn" data-act="close">Close</button></div>`;
+    ${(l.log || []).length ? `<div class="label">History</div>${l.log.slice().reverse().map((x) => `<div class="log">${fmtTime(x.at)} · ${x.step ? `Follow-up ${x.step} of 3` : x.day ? `Day ${x.day}` : 'First call'} · ${esc(label(x.outcome))}${x.note ? ' — ' + esc(x.note) : ''}</div>`).join('')}` : ''}
+    <div class="btnrow"><button class="btn" data-act="close">Close</button></div>`;
   showSuggestions(draft);
 }
 function showSuggestions(text) {
@@ -426,7 +502,7 @@ function openNext(ids, id) {
   const next = ids.slice(i + 1).concat(ids.slice(0, Math.max(i, 0))).find((x) => x !== id && visible.has(x));
   if (next) openSheet(next); else closeSheet();
 }
-function openSheet(id) { ui.openId = id; $('#sheet').innerHTML = ''; renderSheet(); $('#sheetWrap').classList.add('open'); $('#sheet').scrollTop = 0; }
+function openSheet(id) { ui.openId = id; $('#sheet').innerHTML = ''; delete $('#sheet').dataset.id; renderSheet(); $('#sheetWrap').classList.add('open'); $('#sheet').scrollTop = 0; }
 function closeSheet() { ui.openId = null; $('#sheetWrap').classList.remove('open'); }
 
 /* ---------- toast ---------- */
@@ -447,12 +523,13 @@ main.addEventListener('pointerdown', (e) => {
 });
 main.addEventListener('pointermove', (e) => {
   if (!sw || e.pointerId !== sw.id) return;
-  const dx = e.clientX - sw.x, dy = e.clientY - sw.y;
+  let dx = e.clientX - sw.x; const dy = e.clientY - sw.y;
   if (!sw.lock && (Math.abs(dx) > 8 || Math.abs(dy) > 8)) {
     sw.lock = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
     if (sw.lock === 'x') { try { sw.row.setPointerCapture(e.pointerId); } catch (_) {} sw.row.style.transition = 'none'; }
   }
   if (sw.lock !== 'x') return;
+  if (ui.tab === 'called' && dx > 0) dx = 0; // Called tab: swipe left (delete) only
   sw.dx = dx;
   sw.li.dataset.dir = dx > 0 ? 'right' : 'left';
   sw.row.style.transform = `translateX(${dx}px)`;
@@ -475,47 +552,40 @@ main.addEventListener('pointercancel', endSwipe);
 function onSwipe(id, dir) {
   const l = byId(id); if (!l) return;
   if (dir === 'left') return deleteLead(id);
-  if (ui.tab === 'queue' && l.status === 'active') {
-    const prev = JSON.stringify(l);
-    logOutcome(l, 'noanswer', '');
-    save(); render();
-    toast(l.status === 'done' ? `${l.name}: sequence finished` : `${l.name} → Day ${l.seqDay}, ${fmtDate(l.nextDate)}`, 'Undo', () => { Object.assign(l, JSON.parse(prev)); save(); render(); });
-  } else if (l.status !== 'active') {
-    const prev = JSON.stringify(l);
-    startSequence(l); save(); render();
-    toast(`${l.name} added — Day 1 due today`, 'Undo', () => { Object.assign(l, JSON.parse(prev)); save(); render(); });
-  } else { render(); toast(`${l.name} is already in sequence`); }
+  const undo = snapshot(l);
+  logOutcome(l, 'noanswer', '');
+  save(); render();
+  toast(l.status === 'dead' ? `${title(l)}: no answer after day 7 — marked Dead` : `${title(l)}: No Answer · ${stepText(l)} on ${fmtDate(l.nextDate)}`, 'Undo', undo);
 }
 
 /* ---------- events ---------- */
 document.addEventListener('click', (e) => {
   if (suppressClick) { e.preventDefault(); return; }
   const tab = e.target.closest('nav.tabs button');
-  if (tab) { ui.tab = tab.dataset.tab; closeSheet(); render(); window.scrollTo(0, 0); return; }
+  if (tab) { ui.tab = tab.dataset.tab; ui.search = ''; closeSheet(); render(); window.scrollTo(0, 0); return; }
   const go = e.target.closest('[data-go]');
-  if (go) { ui.tab = go.dataset.go; render(); return; }
+  if (go) { ui.tab = go.dataset.go; ui.search = ''; render(); return; }
   const f = e.target.closest('[data-filter]');
   if (f) { ui.dayFilter = f.dataset.filter; render(); return; }
-  const seg = e.target.closest('[data-seg]');
-  if (seg) { ui.leadSeg = seg.dataset.seg; render(); return; }
+  const cf = e.target.closest('[data-cfilter]');
+  if (cf) { ui.calledFilter = cf.dataset.cfilter; render(); return; }
   const call = e.target.closest('[data-call]');
   if (call) { pendingCallId = call.dataset.call; return; } // let tel: link proceed
   const out = e.target.closest('[data-out]');
   if (out) {
     const l = byId(ui.openId); if (!l) return;
-    const note = $('#said')?.value.trim();
-    logOutcome(l, out.dataset.out, note, $('#cbDate')?.value);
+    const undo = snapshot(l);
     const ids = listOrder();
+    logOutcome(l, out.dataset.out, $('#said')?.value.trim());
     save(); render(); openNext(ids, l.id);
-    toast(`${l.name}: ${OUTCOMES[out.dataset.out]}${l.status === 'active' ? ` · next ${fmtDate(l.nextDate)}` : ''}`);
+    const after = l.status === 'active' ? ` · ${stepText(l)} on ${fmtDate(l.nextDate)}` : l.status === 'dead' ? ' · marked Dead' : l.status === 'removed' ? ' · removed from call list' : '';
+    toast(`${title(l)}: ${label(out.dataset.out)}${after}`, 'Undo', undo);
     return;
   }
   const act = e.target.closest('[data-act]');
   if (act) {
-    const l = byId(ui.openId);
     if (act.dataset.act === 'close') closeSheet();
-    else if (act.dataset.act === 'delete' && l) { const ids = listOrder(); deleteLead(l.id); openNext(ids, l.id); }
-    else if (act.dataset.act === 'start' && l) { const ids = listOrder(); startSequence(l); save(); render(); openNext(ids, l.id); toast(`${l.name} added — Day 1 due today`); }
+    else if (act.dataset.act === 'startcalling') { const ids = listOrder(); if (ids[0]) openSheet(ids[0]); }
     return;
   }
   if (e.target.id === 'aiBtn') { runAI(); return; }
@@ -531,9 +601,12 @@ async function runAI() {
   catch (err) { out.innerHTML = `<div class="sug ai"><b>AI coach</b>${esc(err.message)}</div>`; }
   btn.disabled = false; btn.textContent = '✨ Ask AI coach';
 }
-let sugTimer;
+let sugTimer, draftTimer;
 document.addEventListener('input', (e) => {
-  if (e.target.id === 'said') { clearTimeout(sugTimer); sugTimer = setTimeout(() => showSuggestions(e.target.value), 150); }
+  if (e.target.id === 'said') {
+    clearTimeout(sugTimer); sugTimer = setTimeout(() => showSuggestions(e.target.value), 150);
+    const l = byId(ui.openId); if (l) { l.draft = e.target.value; clearTimeout(draftTimer); draftTimer = setTimeout(save, 400); } // unsent notes survive a refresh
+  }
   if (e.target.id === 'search') { ui.search = e.target.value; const pos = e.target.selectionStart; render(); const s = $('#search'); s.focus(); s.setSelectionRange(pos, pos); }
 });
 document.addEventListener('change', async (e) => {
@@ -569,24 +642,26 @@ setInterval(() => { if (today() !== lastDay) { lastDay = today(); render(); } },
 
 function loadSample() {
   const t = today();
-  const mk = (name, company, phone, city, industry, seqDay, nextOffset) => {
-    const l = { id: uid(), name, company, phone, email: '', website: '', city, industry, notes: '', extra: {}, log: [], source: 'sample', createdAt: t };
-    if (seqDay) Object.assign(l, { status: 'active', seqDay, seqStart: addDays(t, -seqDay), nextDate: addDays(t, nextOffset) });
-    else Object.assign(l, { status: 'new', seqDay: null, seqStart: null, nextDate: null });
+  const mk = (company, name, phone, city, industry, score, firstCallAgo, seqStep, nextOffset, outcome) => {
+    const l = { id: uid(), company, name, phone, email: '', website: '', address: '', city, zip: '', industry, description: '', dateFiled: addDays(t, -20), hasWebsite: 'No', googleProfile: '', score, sheetStatus: '', sheetNotes: '', log: [], source: 'sample', createdAt: t, status: 'new', seqStep: 0, firstCall: null, nextDate: null };
+    if (firstCallAgo !== null) {
+      const fc = addDays(t, -firstCallAgo);
+      Object.assign(l, { status: 'active', firstCall: fc, seqStep, nextDate: addDays(t, nextOffset) });
+      l.log = [{ at: new Date(fc + 'T10:00:00').toISOString(), step: 0, outcome: outcome || 'noanswer', note: '' }];
+    }
     return l;
   };
   state.leads.push(
-    mk('Mike Alvarez', 'Alvarez Plumbing', '(555) 201-4410', 'Phoenix', 'Plumbing', 1, 0),
-    mk('Sara Chen', 'Bright Smile Dental', '(555) 201-4411', 'Tempe', 'Dental', 1, -2),
-    mk('James Ortiz', 'Ortiz Roofing', '(555) 201-4412', 'Mesa', 'Roofing', 3, 0),
-    mk('Priya Patel', 'Glow Med Spa', '(555) 201-4413', 'Scottsdale', 'Med spa', 3, -1),
-    mk('Tom Becker', 'Becker HVAC', '(555) 201-4414', 'Chandler', 'HVAC', 5, -3),
-    mk('Lena Ruiz', 'Ruiz Law Group', '(555) 201-4415', 'Phoenix', 'Law', 7, 0),
-    mk('Dan Wells', 'Wells Auto', '(555) 201-4416', 'Gilbert', 'Auto repair', 3, 2),
-    mk('Kim Nguyen', 'Nguyen Landscaping', '(555) 201-4417', 'Tempe', 'Landscaping', null),
-    mk('Chris Lee', 'Lee Electric', '(555) 201-4418', 'Mesa', 'Electrical', null),
+    mk('Alvarez Plumbing', 'Mike Alvarez', '(555) 201-4410', 'Phoenix', 'Plumbing', 92, null),
+    mk('Bright Smile Dental', 'Sara Chen', '(555) 201-4411', 'Tempe', 'Dental', 78, null),
+    mk('Glow Med Spa', 'Priya Patel', '(555) 201-4413', 'Scottsdale', 'Med spa', 85, null),
+    mk('Lee Electric', 'Chris Lee', '(555) 201-4418', 'Mesa', 'Electrical', 61, null),
+    mk('Ortiz Roofing', 'James Ortiz', '(555) 201-4412', 'Mesa', 'Roofing', 88, 3, 0, 0),
+    mk('Becker HVAC', 'Tom Becker', '(555) 201-4414', 'Chandler', 'HVAC', 70, 5, 0, -2, 'interested'),
+    mk('Ruiz Law Group', 'Lena Ruiz', '(555) 201-4415', 'Phoenix', 'Law', 66, 7, 2, 0),
+    mk('Wells Auto', 'Dan Wells', '(555) 201-4416', 'Gilbert', 'Auto repair', 74, 1, 0, 2),
   );
-  save(); ui.tab = 'queue'; render(); toast('Sample leads loaded');
+  save(); ui.tab = 'followups'; render(); toast('Sample leads loaded');
 }
 
 try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) {}
@@ -594,5 +669,5 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js', { s
 render();
 
 // exposed for quick testing in the console
-window.CQ = { queryDueLeads, buildQueueView, logOutcome, parseCSV, rowsToLeads, suggest, sheetCsvUrl };
+window.CQ = { queryDueFollowUps, buildFollowUpView, logOutcome, parseCSV, rowsToLeads, suggest, sheetCsvUrl, migrateLegacy };
 })();

@@ -36,8 +36,14 @@ header { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: c
 h1 { font-size: 24px; margin: 0; letter-spacing: -0.02em; display: flex; align-items: center; gap: 8px; }
 .badge { background: var(--bad); color: #fff; border-radius: 999px; font-size: 13px; font-weight: 700; min-width: 22px; height: 22px; padding: 0 7px; display: inline-flex; align-items: center; justify-content: center; }
 .badge.zero { background: var(--ok); }
-.stats { font-size: 13px; color: var(--muted); text-align: right; }
-.stats b { color: var(--ink); }
+.statbar { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 10px; }
+.statbar div { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 6px 4px; text-align: center; }
+.statbar b { display: block; font-size: 18px; line-height: 1.2; }
+.statbar span { font-size: 11px; color: var(--muted); font-weight: 600; }
+.tag.score { background: #fef3c7; color: #92400e; }
+@media (prefers-color-scheme: dark) { .tag.score { background: #3a2a06; color: #fbbf24; } }
+.outs .btn { min-height: 52px; font-size: 15px; }
+.outs .btn:last-child:nth-child(odd) { grid-column: 1 / -1; }
 .chips { display: flex; gap: 8px; overflow-x: auto; padding: 10px 0 2px; scrollbar-width: none; }
 .chips::-webkit-scrollbar { display: none; }
 .chip { flex: none; border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 6px 12px; font-size: 14px; font-weight: 600; }
@@ -65,7 +71,7 @@ li.swipe[data-dir="right"] .bg .r, li.swipe[data-dir="left"] .bg .l { visibility
 .empty .big { font-size: 56px; line-height: 1; margin-bottom: 12px; }
 .empty h2 { color: var(--ink); margin: 0 0 6px; font-size: 22px; }
 .hint { font-size: 13px; color: var(--muted); text-align: center; margin: 14px 0 0; }
-nav.tabs { position: fixed; bottom: 0; left: 0; right: 0; z-index: 6; display: grid; grid-template-columns: repeat(3, 1fr); background: var(--card); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
+nav.tabs { position: fixed; bottom: 0; left: 0; right: 0; z-index: 6; display: grid; grid-template-columns: repeat(4, 1fr); background: var(--card); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
 nav.tabs button { background: none; border: 0; padding: 10px 0 12px; font-size: 12px; font-weight: 600; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 2px; position: relative; }
 nav.tabs button .ic { font-size: 22px; line-height: 1; }
 nav.tabs button.on { color: var(--accent); }
@@ -108,15 +114,16 @@ textarea { min-height: 84px; resize: vertical; }
 <body>
 <header>
   <div class="top">
-    <h1 id="title">Call Queue <span id="dueBadge" class="badge">0</span></h1>
-    <div class="stats" id="stats"></div>
+    <h1 id="title">To Call <span id="dueBadge" class="badge">0</span></h1>
   </div>
+  <div class="statbar" id="stats"></div>
   <div id="subhead"></div>
 </header>
 <main id="main"></main>
 <nav class="tabs">
-  <button data-tab="queue" class="on"><span class="ic">☎︎</span>Queue<span id="tabBadge" class="badge">0</span></button>
-  <button data-tab="leads"><span class="ic">☰</span>Leads</button>
+  <button data-tab="tocall" class="on"><span class="ic">☎︎</span>To Call</button>
+  <button data-tab="called"><span class="ic">✓</span>Called</button>
+  <button data-tab="followups"><span class="ic">↻</span>Follow-Ups<span id="tabBadge" class="badge">0</span></button>
   <button data-tab="setup"><span class="ic">⚙︎</span>Import</button>
 </nav>
 <div class="sheet-wrap" id="sheetWrap"><div class="sheet" id="sheet"></div></div>
