@@ -20,12 +20,12 @@ const stamp = (iso) => { const d = new Date(iso); return `${isoDate(d)} ${pad(d.
 
 /* ---------- outcomes & statuses ---------- */
 const OUTCOMES = {
-  noanswer: 'No Answer', voicemail: 'Voicemail Left', wrong: 'Wrong Number / Doesn’t Exist', haswebsite: 'Already Has Website', notint: 'Not Interested',
+  noanswer: 'No Answer', voicemail: 'Voicemail Left', followup: 'Follow Up', wrong: 'Wrong Number / Doesn’t Exist', haswebsite: 'Already Has Website', notint: 'Not Interested',
   interested: 'Interested', booked: 'Booked Meeting', won: 'Won',
 };
 const LEGACY = { voicemail: 'Left voicemail', talked: 'Talked – follow up', callback: 'Call back', badnum: 'Bad number' };
 const label = (k) => OUTCOMES[k] || LEGACY[k] || k;
-const SEQUENCE = new Set(['noanswer', 'voicemail', 'interested']); // get day 3 / 5 / 7 follow-ups
+const SEQUENCE = new Set(['noanswer', 'voicemail', 'followup', 'interested']); // get day 3 / 5 / 7 follow-ups
 const REMOVE = new Set(['wrong', 'haswebsite', 'notint']); // leave the call list for good
 const STATUS_LABEL = { new: 'To call', active: 'Follow-up', interested: 'Interested', dead: 'Dead', removed: 'Removed', booked: 'Booked', won: 'Won' };
 const lastLog = (l) => (l.log || [])[(l.log || []).length - 1];
@@ -109,7 +109,7 @@ function logOutcome(lead, outcome, note) {
   if (SEQUENCE.has(outcome)) {
     if (isFollowUp) lead.seqStep = (lead.seqStep || 0) + 1;
     else Object.assign(lead, { status: 'active', firstCall: t, seqStep: 0 });
-    if (lead.seqStep >= OFFSETS.length) { lead.status = outcome === 'interested' ? 'interested' : 'dead'; lead.nextDate = null; }
+    if (lead.seqStep >= OFFSETS.length) { lead.status = outcome === 'interested' || outcome === 'followup' ? 'interested' : 'dead'; lead.nextDate = null; }
     else { const due = addDays(lead.firstCall, OFFSETS[lead.seqStep]); lead.nextDate = due > t ? due : addDays(t, 1); }
   } else if (REMOVE.has(outcome)) { lead.status = 'removed'; lead.nextDate = null; }
   else { lead.status = outcome; lead.nextDate = null; } // booked / won
@@ -395,7 +395,7 @@ function renderToCall() {
 }
 
 const CALLED_FILTERS = [
-  ['all', 'All', () => true], ['noanswer', 'No Answer', (l) => ['noanswer', 'voicemail'].includes(lastOut(l))],
+  ['all', 'All', () => true], ['noanswer', 'No Answer', (l) => ['noanswer', 'voicemail'].includes(lastOut(l))], ['followup', 'Follow Up', (l) => lastOut(l) === 'followup'],
   ['bad', 'Bad Number', (l) => ['wrong', 'badnum'].includes(lastOut(l))], ['noneed', 'No Need', (l) => ['haswebsite', 'notint'].includes(lastOut(l))],
   ['interested', 'Interested', (l) => lastOut(l) === 'interested'], ['booked', 'Booked', (l) => l.status === 'booked'], ['won', 'Won', (l) => l.status === 'won'],
 ];
@@ -457,7 +457,9 @@ function renderSetup() {
   <div class="card"><h3>Add to iPhone home screen</h3><p>Open this page in Safari → Share → <b>Add to Home Screen</b>.</p></div>`;
 }
 
-const OUT_BTNS = [['noanswer', ''], ['wrong', ''], ['haswebsite', ''], ['notint', ''], ['voicemail', 'wide'], ['interested', 'primary'], ['booked', 'ok']];
+// New lead → Day 3; already in follow-ups → the next follow-up day (Day 5, then Day 7).
+const followUpLabel = (l) => (l.status !== 'active' ? 'Follow Up → Day 3' : (l.seqStep || 0) < OFFSETS.length - 1 ? `Follow Up → Day ${OFFSETS[(l.seqStep || 0) + 1]}` : 'Follow Up');
+const OUT_BTNS = [['noanswer', ''], ['wrong', ''], ['haswebsite', ''], ['notint', ''], ['voicemail', ''], ['followup', ''], ['interested', 'primary'], ['booked', 'ok']];
 const link = (v) => (/^https?:\/\//i.test(v) ? v : 'https://' + v);
 function renderSheet() {
   const l = byId(ui.openId);
@@ -492,7 +494,7 @@ function renderSheet() {
     <div id="sugs"></div>
 
     <div class="label">Outcome</div>
-    <div class="grid2 outs">${OUT_BTNS.map(([k, cls]) => `<button class="btn ${cls}" data-out="${k}">${label(k)}</button>`).join('')}</div>
+    <div class="grid2 outs">${OUT_BTNS.map(([k, cls]) => `<button class="btn ${cls}" data-out="${k}">${k === 'followup' ? followUpLabel(l) : label(k)}</button>`).join('')}</div>
 `}
 
     ${(l.log || []).length ? `<div class="label">History</div>${l.log.slice().reverse().map((x) => `<div class="log">${fmtTime(x.at)} · ${x.step ? `Follow-up ${x.step} of 3` : x.day ? `Day ${x.day}` : 'First call'} · ${esc(label(x.outcome))}${x.note ? ' — ' + esc(x.note) : ''}</div>`).join('')}` : ''}
