@@ -385,7 +385,8 @@ const matches = (l) => { const q = ui.search.toLowerCase(); return !q || [l.comp
 const scoreTag = (l) => (scoreNum(l) > -Infinity ? `<span class="tag score">★ ${l.score}</span>` : '');
 const emptyHTML = (icon, head, body, btn) => `<div class="empty"><div class="big">${icon}</div><h2>${head}</h2><div>${body}</div>${btn ? `<div class="btnrow" style="justify-content:center">${btn}</div>` : ''}</div>`;
 
-const toCallList = () => state.leads.filter((l) => l.status === 'new' && matches(l)).sort((a, b) => scoreNum(b) - scoreNum(a) || title(a).localeCompare(title(b)));
+// Same order as the imported file (leads are stored in the order they were imported).
+const toCallList = () => state.leads.filter((l) => l.status === 'new' && matches(l));
 function renderToCall() {
   const all = state.leads.filter((l) => l.status === 'new');
   const list = toCallList();
@@ -398,7 +399,7 @@ function renderToCall() {
     return;
   }
   main.innerHTML = `<ul class="list">${list.slice(0, 500).map((l) => rowHTML(l, { tags: scoreTag(l) }, 'No Answer →')).join('')}</ul>
-    <p class="hint">Highest lead score first · Tap = open lead · Swipe right = No Answer · Swipe left = delete</p>`;
+    <p class="hint">Same order as your file · Tap = open lead · Swipe right = No Answer · Swipe left = delete</p>`;
 }
 
 const CALLED_FILTERS = [
