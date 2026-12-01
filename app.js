@@ -493,10 +493,7 @@ function renderSheet() {
 
     <div class="label">Outcome</div>
     <div class="grid2 outs">${OUT_BTNS.map(([k, cls]) => `<button class="btn ${cls}" data-out="${k}">${label(k)}</button>`).join('')}</div>
-    <p class="hint">Tap an outcome to save it with today’s date and time and move to the next lead. No Answer / Voicemail Left / Interested get follow-ups on day 3, 5 and 7.</p>
-
-    <div class="btnrow"><button class="btn" id="aiBtn">✨ Ask AI coach</button></div>
-    <div id="aiOut"></div>`}
+`}
 
     ${(l.log || []).length ? `<div class="label">History</div>${l.log.slice().reverse().map((x) => `<div class="log">${fmtTime(x.at)} · ${x.step ? `Follow-up ${x.step} of 3` : x.day ? `Day ${x.day}` : 'First call'} · ${esc(label(x.outcome))}${x.note ? ' — ' + esc(x.note) : ''}</div>`).join('')}` : ''}
     <div class="btnrow"><button class="btn" data-act="close">Close</button></div>`;
