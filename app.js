@@ -20,12 +20,12 @@ const stamp = (iso) => { const d = new Date(iso); return `${isoDate(d)} ${pad(d.
 
 /* ---------- outcomes & statuses ---------- */
 const OUTCOMES = {
-  noanswer: 'No Answer', wrong: 'Wrong Number / Doesn’t Exist', haswebsite: 'Already Has Website', notint: 'Not Interested',
+  noanswer: 'No Answer', voicemail: 'Voicemail Left', wrong: 'Wrong Number / Doesn’t Exist', haswebsite: 'Already Has Website', notint: 'Not Interested',
   interested: 'Interested', booked: 'Booked Meeting', won: 'Won',
 };
 const LEGACY = { voicemail: 'Left voicemail', talked: 'Talked – follow up', callback: 'Call back', badnum: 'Bad number' };
 const label = (k) => OUTCOMES[k] || LEGACY[k] || k;
-const SEQUENCE = new Set(['noanswer', 'interested']); // get day 3 / 5 / 7 follow-ups
+const SEQUENCE = new Set(['noanswer', 'voicemail', 'interested']); // get day 3 / 5 / 7 follow-ups
 const REMOVE = new Set(['wrong', 'haswebsite', 'notint']); // leave the call list for good
 const STATUS_LABEL = { new: 'To call', active: 'Follow-up', interested: 'Interested', dead: 'Dead', removed: 'Removed', booked: 'Booked', won: 'Won' };
 const lastLog = (l) => (l.log || [])[(l.log || []).length - 1];
@@ -109,7 +109,7 @@ function logOutcome(lead, outcome, note) {
   if (SEQUENCE.has(outcome)) {
     if (isFollowUp) lead.seqStep = (lead.seqStep || 0) + 1;
     else Object.assign(lead, { status: 'active', firstCall: t, seqStep: 0 });
-    if (lead.seqStep >= OFFSETS.length) { lead.status = outcome === 'noanswer' ? 'dead' : 'interested'; lead.nextDate = null; }
+    if (lead.seqStep >= OFFSETS.length) { lead.status = outcome === 'interested' ? 'interested' : 'dead'; lead.nextDate = null; }
     else { const due = addDays(lead.firstCall, OFFSETS[lead.seqStep]); lead.nextDate = due > t ? due : addDays(t, 1); }
   } else if (REMOVE.has(outcome)) { lead.status = 'removed'; lead.nextDate = null; }
   else { lead.status = outcome; lead.nextDate = null; } // booked / won
@@ -457,7 +457,7 @@ function renderSetup() {
   <div class="card"><h3>Add to iPhone home screen</h3><p>Open this page in Safari → Share → <b>Add to Home Screen</b>.</p></div>`;
 }
 
-const OUT_BTNS = [['noanswer', ''], ['wrong', ''], ['haswebsite', ''], ['notint', ''], ['interested', 'primary'], ['booked', 'ok'], ['won', 'ok']];
+const OUT_BTNS = [['noanswer', ''], ['wrong', ''], ['haswebsite', ''], ['notint', ''], ['voicemail', 'wide'], ['interested', 'primary'], ['booked', 'ok'], ['won', 'ok wide']];
 const link = (v) => (/^https?:\/\//i.test(v) ? v : 'https://' + v);
 function renderSheet() {
   const l = byId(ui.openId);
@@ -493,7 +493,7 @@ function renderSheet() {
 
     <div class="label">Outcome</div>
     <div class="grid2 outs">${OUT_BTNS.map(([k, cls]) => `<button class="btn ${cls}" data-out="${k}">${label(k)}</button>`).join('')}</div>
-    <p class="hint">Tap an outcome to save it with today’s date and time and move to the next lead. No Answer / Interested get follow-ups on day 3, 5 and 7.</p>
+    <p class="hint">Tap an outcome to save it with today’s date and time and move to the next lead. No Answer / Voicemail Left / Interested get follow-ups on day 3, 5 and 7.</p>
 
     <div class="btnrow"><button class="btn" id="aiBtn">✨ Ask AI coach</button></div>
     <div id="aiOut"></div>`}
