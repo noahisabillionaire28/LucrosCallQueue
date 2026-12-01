@@ -293,14 +293,6 @@ function exportCSV() {
 
 /* ---------- suggestions ---------- */
 const me = () => state.settings.myName || '[your name]';
-const first = (l) => (l.name || '').split(' ')[0] || 'there';
-const DAY_TIPS = {
-  1: (l) => `Opener: "Hey ${first(l)}, it's ${me()} — I'll be quick. I was looking at ${l.company || 'your business'} online and had a question: who handles the calls when you can't pick up?" Goal = book a 15-min call, not sell.`,
-  3: () => 'Call at a different time than the first call (early AM or 4–5pm). If they pick up: "Tried you earlier this week — 30 seconds and you tell me if it’s worth a follow-up?"',
-  5: (l) => `Leave a 15-sec voicemail, then text right after: "Hey ${first(l)}, ${me()} here — just left you a VM. Quick q: are you missing calls after hours?"`,
-  7: (l) => `Breakup call: "${first(l)}, I’ve tried you a few times — should I close your file?" Breakups get the highest reply rate. Text the same line if no answer.`,
-};
-const tipDay = (l) => (l.status === 'active' ? OFFSETS[Math.min(l.seqStep || 0, 2)] : 1);
 const RULES = [
   { re: /not interested|no thanks|not looking|don'?t want|remove me|stop calling/, t: 'Not interested', s: ['"Totally fair — most owners say that before they hear the numbers. Can I ask one question and then let you go?"', '"If I could show you 10–20 more booked jobs a month without more ad spend, worth 15 minutes, or still a no?"'], tip: 'Don’t argue. Ask one question. If still no → mark Not Interested.' },
   { re: /email|send (me )?(some )?(info|details|something)|send it over|website/, t: 'Send me info', s: ['"Happy to. So I send the right thing — is your bigger gap getting new leads, or following up with the ones you already get?"', '"I’ll send it now and hold 10 minutes to walk you through it — Tuesday or Thursday better?"'], tip: '"Send info" is a soft brush-off. Tie the email to a calendar slot.' },
@@ -488,14 +480,12 @@ function renderSheet() {
     ${l.email ? `<div class="kv"><a href="mailto:${esc(l.email)}">${esc(l.email)}</a></div>` : ''}
     ${l.website ? `<div class="kv"><a href="${esc(link(l.website))}" target="_blank" rel="noopener">${esc(l.website)}</a></div>` : ''}
     ${l.googleProfile ? `<div class="kv">${/^https?:\/\//i.test(l.googleProfile) ? `<a href="${esc(l.googleProfile)}" target="_blank" rel="noopener">Google profile ↗</a>` : 'Google profile: ' + esc(l.googleProfile)}</div>` : ''}
-    ${l.description ? `<div class="kv">${esc(l.description)}</div>` : ''}
     ${l.sheetNotes ? `<div class="kv">Sheet notes: ${esc(l.sheetNotes)}</div>` : ''}
     ${l.status === 'removed' ? `<div class="sug"><b>Closed · ${esc(label(lastOut(l)))}</b>Bad number / no need leads are off the call list for good — no calls or follow-ups.</div>` : `<div class="btnrow">
       ${phone ? `<a class="btn ok" href="tel:${esc(phone)}" data-call="${l.id}">✆ Call ${esc(l.phone)}</a><a class="btn" href="sms:${esc(phone)}">Text</a>` : '<span class="kv">No phone number</span>'}
     </div>
 
-    <div class="label">Script for this step</div>
-    <div class="sug"><b>${l.status === 'active' ? stepText(l) : 'First call'}</b>${esc(DAY_TIPS[tipDay(l)](l))}</div>
+    <div class="bizcard"><div class="bizname">${esc(title(l))}</div>${l.description || l.industry ? `<div class="bizdesc">${esc(l.description || l.industry)}</div>` : ''}</div>
 
     <div class="label">Notes</div>
     <textarea id="said" placeholder="Notes from this call (type or 🎤 dictate). Saved with the outcome. Objections like “send me an email” get instant suggestions.">${esc(draft)}</textarea>
