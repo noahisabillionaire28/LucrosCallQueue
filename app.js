@@ -377,7 +377,7 @@ function rowHTML(lead, meta, swipeR) {
         <div class="name">${esc(title(lead))}</div>
         <div class="sub">${meta.tags}${esc(sub)}</div>
       </div>
-      ${phone ? `<a class="callbtn" href="tel:${esc(phone)}" data-call="${lead.id}" aria-label="Call">✆</a>` : ''}
+      ${phone && lead.status !== 'removed' ? `<a class="callbtn" href="tel:${esc(phone)}" data-call="${lead.id}" aria-label="Call">✆</a>` : ''}
     </div></li>`;
 }
 const searchBox = () => `<input class="search" type="search" placeholder="Search business, owner, phone, city" value="${esc(ui.search)}" id="search">`;
@@ -403,8 +403,9 @@ function renderToCall() {
 }
 
 const CALLED_FILTERS = [
-  ['all', 'All', () => true], ['active', 'Follow-up', (l) => l.status === 'active'], ['interested', 'Interested', (l) => lastOut(l) === 'interested'],
-  ['booked', 'Booked', (l) => l.status === 'booked'], ['won', 'Won', (l) => l.status === 'won'], ['dead', 'Dead', (l) => l.status === 'dead'], ['removed', 'Removed', (l) => l.status === 'removed'],
+  ['all', 'All', () => true], ['noanswer', 'No Answer', (l) => ['noanswer', 'voicemail'].includes(lastOut(l))],
+  ['bad', 'Bad Number', (l) => ['wrong', 'badnum'].includes(lastOut(l))], ['noneed', 'No Need', (l) => ['haswebsite', 'notint'].includes(lastOut(l))],
+  ['interested', 'Interested', (l) => lastOut(l) === 'interested'], ['booked', 'Booked', (l) => l.status === 'booked'], ['won', 'Won', (l) => l.status === 'won'],
 ];
 function renderCalled(t) {
   const called = state.leads.filter((l) => (l.log || []).length);
@@ -413,9 +414,9 @@ function renderCalled(t) {
   const list = called.filter(fil[2]).filter(matches).sort((a, b) => lastLog(b).at.localeCompare(lastLog(a).at));
   if (!list.length) { main.innerHTML = emptyHTML('📞', called.length ? 'Nothing here' : 'No calls yet', called.length ? 'Try another filter.' : 'Leads show up here once you log an outcome.'); return; }
   main.innerHTML = `<ul class="list">${list.slice(0, 500).map((l) => {
-    const st = l.status === 'active' ? `<span class="tag ${l.nextDate < t ? 'od' : ''}">${stepText(l)} · ${l.nextDate <= t ? (l.nextDate < t ? 'overdue' : 'due today') : fmtDate(l.nextDate)}</span>`
-      : `<span class="tag ${l.status === 'booked' || l.status === 'won' ? 'today' : ''}">${STATUS_LABEL[l.status]}</span>`;
-    return rowHTML(l, { tags: `${st}<span class="tag">${esc(label(lastOut(l)))} · ${fmtTime(lastLog(l).at)}</span>` }, '');
+    const st = l.status === 'active' ? `<span class="tag ${l.nextDate < t ? 'od' : ''}">${(l.seqStep || 0) + 1} of 3 · ${l.nextDate <= t ? (l.nextDate < t ? 'overdue' : 'due today') : fmtDate(l.nextDate)}</span>`
+      : l.status === 'removed' ? '' : `<span class="tag ${l.status === 'booked' || l.status === 'won' ? 'today' : ''}">${STATUS_LABEL[l.status]}</span>`;
+    return rowHTML(l, { tags: `<span class="tag">${esc(label(lastOut(l)))} · ${fmtTime(lastLog(l).at)}</span>${st}` }, '');
   }).join('')}</ul><p class="hint">Tap = open lead · Swipe left = delete</p>`;
 }
 
@@ -489,7 +490,7 @@ function renderSheet() {
     ${l.googleProfile ? `<div class="kv">${/^https?:\/\//i.test(l.googleProfile) ? `<a href="${esc(l.googleProfile)}" target="_blank" rel="noopener">Google profile ↗</a>` : 'Google profile: ' + esc(l.googleProfile)}</div>` : ''}
     ${l.description ? `<div class="kv">${esc(l.description)}</div>` : ''}
     ${l.sheetNotes ? `<div class="kv">Sheet notes: ${esc(l.sheetNotes)}</div>` : ''}
-    <div class="btnrow">
+    ${l.status === 'removed' ? `<div class="sug"><b>Closed · ${esc(label(lastOut(l)))}</b>Bad number / no need leads are off the call list for good — no calls or follow-ups.</div>` : `<div class="btnrow">
       ${phone ? `<a class="btn ok" href="tel:${esc(phone)}" data-call="${l.id}">✆ Call ${esc(l.phone)}</a><a class="btn" href="sms:${esc(phone)}">Text</a>` : '<span class="kv">No phone number</span>'}
     </div>
 
@@ -505,7 +506,7 @@ function renderSheet() {
     <p class="hint">Tap an outcome to save it with today’s date and time and move to the next lead. No Answer / Interested get follow-ups on day 3, 5 and 7.</p>
 
     <div class="btnrow"><button class="btn" id="aiBtn">✨ Ask AI coach</button></div>
-    <div id="aiOut"></div>
+    <div id="aiOut"></div>`}
 
     ${(l.log || []).length ? `<div class="label">History</div>${l.log.slice().reverse().map((x) => `<div class="log">${fmtTime(x.at)} · ${x.step ? `Follow-up ${x.step} of 3` : x.day ? `Day ${x.day}` : 'First call'} · ${esc(label(x.outcome))}${x.note ? ' — ' + esc(x.note) : ''}</div>`).join('')}` : ''}
     <div class="btnrow"><button class="btn" data-act="close">Close</button></div>`;
@@ -573,6 +574,7 @@ main.addEventListener('pointercancel', endSwipe);
 function onSwipe(id, dir) {
   const l = byId(id); if (!l) return;
   if (dir === 'left') return deleteLead(id);
+  if (l.status === 'removed') return render();
   const undo = snapshot(l);
   logOutcome(l, 'noanswer', '');
   save(); render();
@@ -594,7 +596,7 @@ document.addEventListener('click', (e) => {
   if (call) { pendingCallId = call.dataset.call; return; } // let tel: link proceed
   const out = e.target.closest('[data-out]');
   if (out) {
-    const l = byId(ui.openId); if (!l) return;
+    const l = byId(ui.openId); if (!l || l.status === 'removed') return;
     const undo = snapshot(l);
     const ids = listOrder();
     logOutcome(l, out.dataset.out, $('#said')?.value.trim());
