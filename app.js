@@ -488,7 +488,7 @@ function renderSheet() {
     <div class="bizcard"><div class="bizname">${esc(title(l))}</div>${l.description || l.industry ? `<div class="bizdesc">${esc(l.description || l.industry)}</div>` : ''}</div>
 
     <div class="label">Notes</div>
-    <textarea id="said" placeholder="Notes from this call (type or 🎤 dictate). Saved with the outcome. Objections like “send me an email” get instant suggestions.">${esc(draft)}</textarea>
+    <textarea id="said">${esc(draft)}</textarea>
     <div id="sugs"></div>
 
     <div class="label">Outcome</div>
