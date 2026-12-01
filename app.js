@@ -457,7 +457,7 @@ function renderSetup() {
   <div class="card"><h3>Add to iPhone home screen</h3><p>Open this page in Safari → Share → <b>Add to Home Screen</b>.</p></div>`;
 }
 
-const OUT_BTNS = [['noanswer', ''], ['wrong', ''], ['haswebsite', ''], ['notint', ''], ['voicemail', 'wide'], ['interested', 'primary'], ['booked', 'ok'], ['won', 'ok wide']];
+const OUT_BTNS = [['noanswer', ''], ['wrong', ''], ['haswebsite', ''], ['notint', ''], ['voicemail', 'wide'], ['interested', 'primary'], ['booked', 'ok']];
 const link = (v) => (/^https?:\/\//i.test(v) ? v : 'https://' + v);
 function renderSheet() {
   const l = byId(ui.openId);
