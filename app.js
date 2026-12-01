@@ -263,6 +263,25 @@ const EXPORT_COLS = [
   ['Call Log', (l) => (l.log || []).map((x) => `${stamp(x.at)} · ${label(x.outcome)}${x.note ? ' · ' + x.note.replace(/\s*\n\s*/g, ' ') : ''}`).join('\n')],
   ['Latest Note', (l) => lastLog(l)?.note],
 ];
+// Copy the leads still left To Call (same order as the list) using the sheet's own column names,
+// so the CSV can be checked elsewhere and uploaded again: matching rows update by phone number.
+const COPY_COLS = [
+  ['Business Name', 'company'], ['Owner Name', 'name'], ['Business Type', 'industry'], ['Address', 'address'], ['City', 'city'], ['Zip', 'zip'],
+  ['Phone', 'phone'], ['Email', 'email'], ['Has Website', 'hasWebsite'], ['Website URL', 'website'], ['Google Profile', 'googleProfile'], ['Lead Score', 'score'],
+];
+async function copyToCallCSV() {
+  const q = (v) => (/[",\n]/.test(String(v ?? '')) ? `"${String(v).replace(/"/g, '""')}"` : String(v ?? ''));
+  const rows = toCallList();
+  const text = [COPY_COLS.map(([h]) => h).join(',')].concat(rows.map((l) => COPY_COLS.map(([, k]) => q(l[k])).join(','))).join('\n');
+  try { await navigator.clipboard.writeText(text); }
+  catch (e) { // older iOS / blocked clipboard: fall back to a hidden textarea
+    const ta = document.createElement('textarea'); ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy'); ta.remove();
+    if (!ok) { toast('Could not copy — use Import → Export CSV instead'); return; }
+  }
+  toast(`Copied ${rows.length} lead${rows.length === 1 ? '' : 's'} as CSV`);
+}
 function exportCSV() {
   const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const lines = [EXPORT_COLS.map(([h]) => q(h)).join(',')].concat(state.leads.map((l) => EXPORT_COLS.map(([, f]) => q(f(l))).join(',')));
@@ -366,10 +385,11 @@ const matches = (l) => { const q = ui.search.toLowerCase(); return !q || [l.comp
 const scoreTag = (l) => (scoreNum(l) > -Infinity ? `<span class="tag score">★ ${l.score}</span>` : '');
 const emptyHTML = (icon, head, body, btn) => `<div class="empty"><div class="big">${icon}</div><h2>${head}</h2><div>${body}</div>${btn ? `<div class="btnrow" style="justify-content:center">${btn}</div>` : ''}</div>`;
 
+const toCallList = () => state.leads.filter((l) => l.status === 'new' && matches(l)).sort((a, b) => scoreNum(b) - scoreNum(a) || title(a).localeCompare(title(b)));
 function renderToCall() {
   const all = state.leads.filter((l) => l.status === 'new');
-  const list = all.filter(matches).sort((a, b) => scoreNum(b) - scoreNum(a) || title(a).localeCompare(title(b)));
-  $('#subhead').innerHTML = searchBox() + (list.length ? `<div class="btnrow"><button class="btn primary block" data-act="startcalling">Start calling · ${list.length} lead${list.length > 1 ? 's' : ''} →</button></div>` : '');
+  const list = toCallList();
+  $('#subhead').innerHTML = searchBox() + (list.length ? `<div class="btnrow"><button class="btn primary" data-act="startcalling">Start calling · ${list.length} →</button><button class="btn" data-act="copycsv" style="flex:0 0 auto">⧉ Copy CSV</button></div>` : '');
   if (!list.length) {
     main.innerHTML = !state.leads.length
       ? emptyHTML('📥', 'No leads yet', 'Upload your New Business Leads CSV to start.', '<button class="btn primary" data-go="setup">Import leads</button>')
@@ -586,6 +606,7 @@ document.addEventListener('click', (e) => {
   if (act) {
     if (act.dataset.act === 'close') closeSheet();
     else if (act.dataset.act === 'startcalling') { const ids = listOrder(); if (ids[0]) openSheet(ids[0]); }
+    else if (act.dataset.act === 'copycsv') copyToCallCSV();
     return;
   }
   if (e.target.id === 'aiBtn') { runAI(); return; }
