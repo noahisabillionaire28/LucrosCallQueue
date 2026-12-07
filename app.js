@@ -120,10 +120,13 @@ function deleteLead(id) {
   if (i < 0) return;
   lastDeleted = { lead: state.leads[i], index: i };
   state.leads.splice(i, 1);
+  const key = leadKey(lastDeleted.lead); state.deleted = state.deleted || [];
+  if (!state.deleted.includes(key)) state.deleted.push(key); // so the sheet sync doesn't add it back
   save(); render();
   toast(`Deleted ${title(lastDeleted.lead)}`, 'Undo', () => {
     if (!lastDeleted) return;
     state.leads.splice(lastDeleted.index, 0, lastDeleted.lead);
+    state.deleted = (state.deleted || []).filter((k) => k !== leadKey(lastDeleted.lead));
     lastDeleted = null; save(); render();
   });
 }
@@ -214,14 +217,19 @@ function rowsToLeads(rows) {
 const leadKey = (l) => { const d = (l.phone || '').replace(/\D/g, '').slice(-10); return d.length >= 7 ? 'p' + d : 'n' + (l.name + '|' + l.company).toLowerCase(); };
 function mergeLeads(incoming, source) {
   const map = new Map(state.leads.map((l) => [leadKey(l), l]));
+  const deleted = new Set(source === 'sheet' ? state.deleted || [] : []);
   let added = 0, updated = 0;
   for (const { restore, ...n } of incoming) {
     const ex = map.get(leadKey(n));
-    if (ex) { for (const k of SHEET_FIELDS) if (n[k] !== '' && n[k] !== null) ex[k] = n[k]; updated++; }
-    else { const l = Object.assign({ id: uid(), status: 'new', seqStep: 0, firstCall: null, nextDate: null, log: [], source, createdAt: today() }, n); state.leads.push(l); map.set(leadKey(l), l); added++; }
+    if (!ex && deleted.has(leadKey(n))) continue;
+    if (ex) {
+      let changed = false;
+      for (const k of SHEET_FIELDS) if (n[k] !== '' && n[k] !== null && ex[k] !== n[k]) { ex[k] = n[k]; changed = true; }
+      if (changed || restore) updated++;
+    } else { const l = Object.assign({ id: uid(), status: 'new', seqStep: 0, firstCall: null, nextDate: null, log: [], source, createdAt: today() }, n); state.leads.push(l); map.set(leadKey(l), l); added++; }
     if (restore) applyRestore(map.get(leadKey(n)), restore);
   }
-  save(); render();
+  if (added || updated) { save(); render(); }
   return { added, updated };
 }
 function applyRestore(l, r) {
@@ -245,9 +253,18 @@ function sheetCsvUrl(url) {
 async function syncSheet(url) {
   const csvUrl = sheetCsvUrl(url);
   if (!csvUrl) throw new Error('That does not look like a Google Sheets link.');
-  const res = await fetch(csvUrl, { cache: 'no-store' });
-  const text = await res.text();
-  if (!res.ok || /^\s*<(!doctype|html)/i.test(text)) throw new Error('Could not read the sheet. Set sharing to "Anyone with the link → Viewer".');
+  let res, text;
+  try {
+    // our own server fetches the sheet (avoids Safari blocking Google from the page)
+    res = await fetch('/api/sheet?url=' + encodeURIComponent(url), { cache: 'no-store' });
+    text = await res.text();
+    if (res.status === 404 && /^\s*</.test(text)) throw new Error('no server'); // local preview: fall back to direct
+  } catch (e) {
+    try { res = await fetch(csvUrl, { cache: 'no-store' }); text = await res.text(); }
+    catch (e2) { throw new Error('Could not reach your Google Sheet. Check your connection, and make sure the sheet is shared as "Anyone with the link → Viewer".'); }
+  }
+  if (!res.ok) throw new Error(text && text.length < 300 && !/^\s*</.test(text) ? text : 'Could not read the sheet. In Google Sheets: Share → General access → "Anyone with the link" → Viewer.');
+  if (/^\s*<(!doctype|html)/i.test(text)) throw new Error('Could not read the sheet. In Google Sheets: Share → General access → "Anyone with the link" → Viewer.');
   return mergeLeads(rowsToLeads(parseCSV(text)), 'sheet');
 }
 const EXPORT_COLS = [
@@ -440,10 +457,10 @@ function renderSetup() {
   main.innerHTML = `
   <div class="card"><h3>Upload CSV</h3><p>Columns from your New Business Leads sheet are detected automatically (Business Name, Owner Name, Phone, Lead Score…). Extra columns are ignored. Duplicates (same phone) are merged and call history is kept.</p>
     <label class="btn primary block">Choose CSV file<input type="file" accept=".csv,text/csv" id="csvFile" hidden></label></div>
-  <div class="card"><h3>Google Sheet</h3><p>Share the sheet as <b>Anyone with the link → Viewer</b>, paste the link, tap Sync. Re-sync anytime to pull new rows.</p>
+  <div class="card"><h3>Google Sheet</h3><p>Share the sheet as <b>Anyone with the link → Viewer</b>, paste the link and tap Sync <b>once</b>. After that the app checks your sheet by itself every time you open it and every 5 minutes: new rows go to the end of To Call, and your call progress is never overwritten.</p>
     <input type="url" id="sheetUrl" placeholder="https://docs.google.com/spreadsheets/d/…" value="${esc(s.sheetUrl || '')}">
     <div class="btnrow"><button class="btn primary" id="syncBtn">Sync sheet</button></div>
-    ${s.lastSync ? `<p style="margin:8px 0 0">Last sync: ${esc(s.lastSync)}</p>` : ''}</div>
+    ${s.lastSync ? `<p style="margin:8px 0 0">${s.sheetUrl ? 'Auto-sync on · ' : ''}Last sync: ${esc(s.lastSync)}</p>` : ''}</div>
   <div class="card"><h3>AI coach (optional)</h3><p>Instant objection suggestions work offline. For AI suggestions on any reply, add a Claude API key (stored only on this phone).</p>
     <input type="text" id="myName" placeholder="Your name (used in scripts)" value="${esc(s.myName || '')}">
     <div style="height:8px"></div>
@@ -644,9 +661,25 @@ document.addEventListener('click', async (e) => {
   if (id === 'sampleBtn') loadSample();
 });
 
+// Google Sheet auto-sync: on open, when coming back to the app, and every 5 minutes. Quiet unless new leads arrive.
+let syncing = false;
+async function autoSync() {
+  const url = state.settings.sheetUrl;
+  if (!url || syncing || navigator.onLine === false) return;
+  syncing = true;
+  try {
+    const r = await syncSheet(url);
+    state.settings.lastSync = new Date().toLocaleString(); save();
+    if (r.added) toast(`${r.added} new lead${r.added === 1 ? '' : 's'} from your Google Sheet`);
+  } catch (e) { /* offline or sheet not shared: try again next time */ }
+  finally { syncing = false; }
+}
+setInterval(() => { if (document.visibilityState === 'visible') autoSync(); }, 5 * 60000);
+
 // After a tel: call, coming back to the app opens the lead so you can log the outcome.
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
+  autoSync();
   render(); // also refreshes "today" if the date rolled over
   if (pendingCallId && byId(pendingCallId)) { const id = pendingCallId; pendingCallId = null; setTimeout(() => openSheet(id), 300); }
 });
@@ -680,6 +713,7 @@ function loadSample() {
 try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) {}
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
 render();
+autoSync();
 
 // exposed for quick testing in the console
 window.CQ = { queryDueFollowUps, buildFollowUpView, logOutcome, parseCSV, rowsToLeads, suggest, sheetCsvUrl, migrateLegacy };
